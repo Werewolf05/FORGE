@@ -90,10 +90,10 @@ class StubDocker:
     def image(self) -> str:
         return "mock-verification-image"
 
-    def is_available(self) -> bool:
+    def is_available(self, timeout_seconds: float = 10) -> bool:
         return self.available
 
-    def image_available(self) -> bool:
+    def image_available(self, timeout_seconds: float = 10) -> bool:
         return self.has_image
 
     def run(

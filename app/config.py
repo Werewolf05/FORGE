@@ -18,6 +18,15 @@ class Settings(BaseModel):
         default_factory=lambda: ["/tmp", "/home"],
     )
     issue_max_length: int = Field(default=12000)
+    max_recovery_attempts: int = Field(default=2, ge=1, le=10)
+    recovery_timeout_seconds: int = Field(default=300, ge=1, le=1800)
+    repair_provider: str = Field(default="unavailable")
+    repair_model: str = Field(default="auto")
+    repair_context_file_bytes: int = Field(default=16_384, ge=1024, le=262_144)
+    repair_context_total_bytes: int = Field(default=65_536, ge=4096, le=1_048_576)
+    optimization_enabled: bool = Field(default=False)
+    telemetry_enabled: bool = Field(default=False)
+    telemetry_endpoint: str | None = Field(default=None)
 
 
 def load_settings() -> Settings:
@@ -28,6 +37,15 @@ def load_settings() -> Settings:
         debug=os.getenv("ASEP_DEBUG", "false").lower() == "true",
         allowed_repository_roots=parsed_roots if parsed_roots else ["/tmp", "/home"],
         issue_max_length=int(os.getenv("ASEP_ISSUE_MAX_LENGTH", "12000")),
+        max_recovery_attempts=int(os.getenv("ASEP_MAX_RECOVERY_ATTEMPTS", "2")),
+        recovery_timeout_seconds=int(os.getenv("ASEP_RECOVERY_TIMEOUT_SECONDS", "300")),
+        repair_provider=os.getenv("ASEP_REPAIR_PROVIDER", "unavailable"),
+        repair_model=os.getenv("ASEP_REPAIR_MODEL", "auto"),
+        repair_context_file_bytes=int(os.getenv("ASEP_REPAIR_CONTEXT_FILE_BYTES", "16384")),
+        repair_context_total_bytes=int(os.getenv("ASEP_REPAIR_CONTEXT_TOTAL_BYTES", "65536")),
+        optimization_enabled=os.getenv("ASEP_OPTIMIZATION_ENABLED", "false").lower() == "true",
+        telemetry_enabled=os.getenv("ASEP_TELEMETRY_ENABLED", "false").lower() == "true",
+        telemetry_endpoint=os.getenv("ASEP_TELEMETRY_ENDPOINT") or None,
     )
 
 

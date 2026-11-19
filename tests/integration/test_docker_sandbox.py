@@ -154,7 +154,8 @@ def test_actual_verification_service_runs_asep_suite_in_docker(tmp_path: Path) -
         repository,
         ignore=ignore_patterns(
             ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache",
-            "__pycache__", "*.egg-info", ".venv", ".env",
+            "__pycache__", "*.egg-info", "*.db", "*.db-shm", "*.db-wal",
+            ".venv", ".env",
         ),
     )
     subprocess.run(["git", "init", str(repository)], check=True, capture_output=True)

@@ -10,6 +10,7 @@ from app.models.task import (
     ReportStatus,
     VerificationCheck,
 )
+from app.vgro.fingerprint import evaluation_fingerprint
 from app.vgro.models import (
     VGRODecision,
     VGRODecisionResult,
@@ -24,6 +25,16 @@ class VGRODecisionEngine:
     """Evaluate structured evidence without depending on API or execution services."""
 
     def evaluate(self, evidence: VGROEvidence, policy: VGROPolicy) -> VGRODecisionResult:
+        result = self._evaluate(evidence, policy)
+        fingerprint = evaluation_fingerprint(
+            evidence,
+            policy,
+            result.remaining_retry_budget,
+            result.remaining_repair_budget,
+        )
+        return result.model_copy(update={"evaluation_fingerprint": fingerprint})
+
+    def _evaluate(self, evidence: VGROEvidence, policy: VGROPolicy) -> VGRODecisionResult:
         retry_used = 0
         repair_used = 0
         for attempt in evidence.recovery_attempts:
@@ -595,7 +606,11 @@ class VGRODecisionEngine:
                 return self._policy_review(
                     evidence, policy, retry_used, repair_used, references
                 )
-            remaining = max(0, policy.max_retry_attempts - retry_used)
+            remaining = (
+                evidence.remaining_retry_budget
+                if evidence.remaining_retry_budget is not None
+                else max(0, policy.max_retry_attempts - retry_used)
+            )
             if remaining == 0:
                 return self._result(
                     VGRODecision.HUMAN_REVIEW,
@@ -628,7 +643,11 @@ class VGRODecisionEngine:
                 return self._policy_review(
                     evidence, policy, retry_used, repair_used, references
                 )
-            remaining = max(0, policy.max_repair_attempts - repair_used)
+            remaining = (
+                evidence.remaining_repair_budget
+                if evidence.remaining_repair_budget is not None
+                else max(0, policy.max_repair_attempts - repair_used)
+            )
             if remaining == 0:
                 return self._result(
                     VGRODecision.HUMAN_REVIEW,
@@ -742,8 +761,16 @@ class VGRODecisionEngine:
             evidence_references=references,
             policy_version=policy.version,
             another_attempt_permitted=another_attempt_permitted,
-            remaining_retry_budget=max(0, policy.max_retry_attempts - retry_used),
-            remaining_repair_budget=max(0, policy.max_repair_attempts - repair_used),
+            remaining_retry_budget=(
+                evidence.remaining_retry_budget
+                if evidence.remaining_retry_budget is not None
+                else max(0, policy.max_retry_attempts - retry_used)
+            ),
+            remaining_repair_budget=(
+                evidence.remaining_repair_budget
+                if evidence.remaining_repair_budget is not None
+                else max(0, policy.max_repair_attempts - repair_used)
+            ),
             human_approval_required=decision == VGRODecision.HUMAN_REVIEW,
         )
 

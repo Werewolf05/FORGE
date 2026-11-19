@@ -120,10 +120,10 @@ def test_patch_and_evidence_endpoints_return_stored_artifacts(tmp_path, monkeypa
     class DockerUnavailable:
         image = "missing-test-image"
 
-        def is_available(self) -> bool:
+        def is_available(self, timeout_seconds: float = 10) -> bool:
             return False
 
-        def image_available(self) -> bool:
+        def image_available(self, timeout_seconds: float = 10) -> bool:
             return False
 
     services = app.state.services
@@ -227,7 +227,7 @@ def test_vgro_evaluation_and_latest_decision_endpoints() -> None:
     diff = "diff --git a/src/api.py b/src/api.py\n"
     patch = PatchArtifact(
         task_id=task.task_id,
-        patch_id="patch-vgro-api-test",
+        patch_id=f"patch-vgro-api-{task.task_id}",
         patch_sha256=hashlib.sha256(diff.encode()).hexdigest(),
         patch_size=len(diff.encode()),
         diff=diff,

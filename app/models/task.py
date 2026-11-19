@@ -60,6 +60,7 @@ class PatchArtifact(BaseModel):
     changed_file_hashes: dict[str, str] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     summary: str = ""
+    version: int = 1
 
 
 class FailureClassification(str, Enum):
@@ -97,6 +98,8 @@ class VerificationReport(BaseModel):
     checks: list[VerificationCheck] = Field(default_factory=list)
     docker_available: bool = False
     image_available: bool = False
+    report_id: str | None = None
+    sequence: int = 1
 
 
 class CheckStatus(str, Enum):

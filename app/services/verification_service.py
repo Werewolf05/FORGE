@@ -30,11 +30,33 @@ class VerificationService:
         task_id: str,
         worktree_path: str,
         patch: PatchArtifact | None,
+        timeout_seconds: float | None = None,
     ) -> VerificationReport:
         checks: list[VerificationCheck] = []
         worktree = Path(worktree_path).resolve(strict=True)
-        docker_available = self.docker_service.is_available()
-        image_available = docker_available and self.docker_service.image_available()
+        deadline = (
+            time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        )
+        remaining = deadline - time.monotonic() if deadline is not None else 10.0
+        preflight_timed_out = remaining <= 0
+        docker_available = (
+            self.docker_service.is_available(timeout_seconds=min(10.0, remaining))
+            if remaining > 0
+            else False
+        )
+        remaining = deadline - time.monotonic() if deadline is not None else 10.0
+        preflight_timed_out = preflight_timed_out or (
+            deadline is not None and remaining <= 0
+        )
+        image_available = (
+            self.docker_service.image_available(timeout_seconds=min(10.0, remaining))
+            if docker_available and remaining > 0
+            else False
+        )
+        remaining = deadline - time.monotonic() if deadline is not None else 10.0
+        preflight_timed_out = preflight_timed_out or (
+            deadline is not None and remaining <= 0
+        )
 
         paths_check = self._check_changed_paths(task_id, worktree, patch)
         checks.append(paths_check)
@@ -58,7 +80,9 @@ class VerificationService:
             "mypy": ["mypy", "--cache-dir", "/tmp/mypy-cache", "app"],
         }
         prerequisite_message = (
-            "Docker daemon is unavailable."
+            "Recovery wall-clock limit was reached during Docker preflight."
+            if preflight_timed_out
+            else "Docker daemon is unavailable."
             if not docker_available
             else f"Verification image '{self.docker_service.image}' is unavailable."
         )
@@ -77,10 +101,27 @@ class VerificationService:
                     )
                 )
                 continue
+            remaining = (
+                deadline - time.monotonic() if deadline is not None else 120.0
+            )
+            if remaining <= 0:
+                checks.append(
+                    VerificationCheck(
+                        check_id=f"docker-{check_name}",
+                        check_name=f"{check_name} verification",
+                        command=command,
+                        status=CheckStatus.ERROR,
+                        mandatory=True,
+                        stderr="Recovery wall-clock limit was reached before this check started.",
+                    )
+                )
+                continue
             started = time.perf_counter()
             try:
                 result: DockerExecutionResult = self.docker_service.run(
-                    str(worktree), command, timeout_seconds=120
+                    str(worktree),
+                    command,
+                    timeout_seconds=min(120.0, remaining),
                 )
                 checks.append(
                     VerificationCheck(
@@ -88,6 +129,7 @@ class VerificationService:
                         check_name=f"{check_name} verification",
                         command=command,
                         status=result.status,
+                        failure_classification=result.failure_classification,
                         mandatory=True,
                         exit_code=result.exit_code,
                         duration_ms=result.duration_ms,

@@ -4,8 +4,12 @@ import hashlib
 import os
 import stat
 import subprocess
+import uuid
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.base import AIProvider
 from app.models.issue import IssueCreate
@@ -40,6 +44,16 @@ class PatchGenerationService:
     def generate_patch(self, issue: IssueCreate, task: EngineeringTask) -> PatchArtifact:
         if self.provider is None:
             raise ValueError("Patch generation requires an AI provider implementation.")
+        proposal = self.provider.generate_patch_proposal(issue, task)
+        return self.apply_proposal(task, proposal)
+
+    def apply_proposal(
+        self,
+        task: EngineeringTask,
+        proposal: dict[str, Any],
+        persist: Callable[[PatchArtifact], PatchArtifact] | None = None,
+    ) -> PatchArtifact:
+        """Validate and apply a candidate proposal only within its managed worktree."""
         if task.worktree_path is None:
             raise ValueError(f"Task '{task.task_id}' does not have a valid worktree.")
         worktree = WorktreeRecord(
@@ -49,7 +63,6 @@ class PatchGenerationService:
             base_commit_sha=task.base_commit_sha or "",
         )
         worktree_root = self.worktree_manager.validate_worktree(worktree)
-        proposal = self.provider.generate_patch_proposal(issue, task)
         if proposal.get("status") == "rejected":
             raise ValueError(f"Patch proposal rejected: {proposal.get('reason', 'Unknown reason')}")
 
@@ -102,22 +115,32 @@ class PatchGenerationService:
                 content = self._safe_read(worktree_root, path)
                 if content is not None:
                     file_hashes[path] = hashlib.sha256(content).hexdigest()
-        except (OSError, ValueError, RuntimeError, TypeError, subprocess.SubprocessError):
+            artifact = PatchArtifact(
+                task_id=task.task_id,
+                patch_id=f"patch-{uuid.uuid4().hex}",
+                patch_sha256=hashlib.sha256(diff_bytes).hexdigest(),
+                patch_size=len(diff_bytes),
+                diff=diff_bytes.decode("utf-8"),
+                changed_files=changed_files,
+                file_changes=file_changes,
+                changed_file_hashes=file_hashes,
+                summary=str(proposal.get("summary", "Patch generated successfully.")),
+            )
+            if persist is not None:
+                artifact = persist(artifact)
+        except (
+            OSError,
+            RuntimeError,
+            SQLAlchemyError,
+            TypeError,
+            ValueError,
+            subprocess.SubprocessError,
+        ):
             self._restore_snapshots(worktree_root, snapshots)
             self._remove_created_directories(worktree_root, created_directories)
             raise
 
-        return PatchArtifact(
-            task_id=task.task_id,
-            patch_id=f"patch-{task.task_id}",
-            patch_sha256=hashlib.sha256(diff_bytes).hexdigest(),
-            patch_size=len(diff_bytes),
-            diff=diff_bytes.decode("utf-8"),
-            changed_files=changed_files,
-            file_changes=file_changes,
-            changed_file_hashes=file_hashes,
-            summary=str(proposal.get("summary", "Patch generated successfully.")),
-        )
+        return artifact
 
     def _validate_proposal(
         self,

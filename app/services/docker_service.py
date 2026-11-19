@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import subprocess
@@ -8,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.models.task import CheckStatus
+from app.models.task import CheckStatus, FailureClassification
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,7 @@ class DockerExecutionResult:
     stdout: str
     stderr: str
     duration_ms: int
+    failure_classification: FailureClassification = FailureClassification.UNKNOWN
 
 
 class DockerSandboxService:
@@ -26,7 +28,7 @@ class DockerSandboxService:
     def __init__(self, image: str = "asep-verification:0.1.0") -> None:
         self.image = image
 
-    def is_available(self) -> bool:
+    def is_available(self, timeout_seconds: float = 10) -> bool:
         if shutil.which("docker") is None:
             return False
         try:
@@ -35,20 +37,20 @@ class DockerSandboxService:
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=10,
+                timeout=timeout_seconds,
             )
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0
 
-    def image_available(self) -> bool:
+    def image_available(self, timeout_seconds: float = 10) -> bool:
         try:
             result = subprocess.run(
                 ["docker", "image", "inspect", self.image],
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=10,
+                timeout=timeout_seconds,
             )
         except (OSError, subprocess.TimeoutExpired):
             return False
@@ -58,7 +60,7 @@ class DockerSandboxService:
         self,
         worktree_path: str,
         command: list[str],
-        timeout_seconds: int = 120,
+        timeout_seconds: float = 120,
     ) -> DockerExecutionResult:
         if not self.is_available():
             return DockerExecutionResult(
@@ -111,19 +113,22 @@ class DockerSandboxService:
             *command,
         ]
         started = time.perf_counter()
+        operation_started = time.monotonic()
         stdout = ""
         stderr = ""
         exit_code: int | None = None
         status = CheckStatus.ERROR
+        classification = FailureClassification.UNKNOWN
         try:
             created = subprocess.run(
                 create_command,
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=30,
+                timeout=min(30, timeout_seconds),
             )
             if created.returncode != 0:
+                exit_code = created.returncode
                 stderr = created.stderr.strip() or created.stdout.strip()
                 if (
                     "executable file not found" in stderr.lower()
@@ -131,22 +136,30 @@ class DockerSandboxService:
                     or "unable to find image" in stderr.lower()
                 ):
                     status = CheckStatus.SKIPPED
+                    classification = FailureClassification.UNKNOWN
+                elif self._is_transient_docker_error(stderr):
+                    status = CheckStatus.FAIL
+                    classification = FailureClassification.TRANSIENT_INFRASTRUCTURE
                 else:
                     status = CheckStatus.ERROR
-                return DockerExecutionResult(
-                    status, created.returncode, "", stderr, int((time.perf_counter() - started) * 1000)
+                    classification = FailureClassification.UNKNOWN
+            else:
+                remaining = timeout_seconds - (time.monotonic() - operation_started)
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(
+                        ["docker", "start", "--attach", container_name], timeout_seconds
+                    )
+                result = subprocess.run(
+                    ["docker", "start", "--attach", container_name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=remaining,
                 )
-            result = subprocess.run(
-                ["docker", "start", "--attach", container_name],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout_seconds,
-            )
-            exit_code = result.returncode
-            stdout = result.stdout
-            stderr = result.stderr
-            status = CheckStatus.PASS if exit_code == 0 else CheckStatus.FAIL
+                exit_code = result.returncode
+                stdout = result.stdout
+                stderr = result.stderr
+                status = CheckStatus.PASS if exit_code == 0 else CheckStatus.FAIL
         except subprocess.TimeoutExpired as exc:
             stdout = self._decode_output(exc.stdout)
             stderr = self._decode_output(exc.stderr)
@@ -154,7 +167,19 @@ class DockerSandboxService:
             status = CheckStatus.ERROR
         except OSError as exc:
             stderr = f"Unable to execute Docker CLI: {exc}"
-            status = CheckStatus.ERROR
+            transient_errnos = {
+                errno.EAGAIN,
+                errno.ECONNRESET,
+                errno.ETIMEDOUT,
+                errno.ECONNREFUSED,
+                errno.ENETUNREACH,
+            }
+            if exc.errno in transient_errnos:
+                status = CheckStatus.FAIL
+                classification = FailureClassification.TRANSIENT_INFRASTRUCTURE
+            else:
+                status = CheckStatus.ERROR
+                classification = FailureClassification.UNKNOWN
         finally:
             try:
                 cleanup = subprocess.run(
@@ -162,14 +187,16 @@ class DockerSandboxService:
                     capture_output=True,
                     text=True,
                     check=False,
-                    timeout=30,
+                    timeout=5,
                 )
                 cleanup_error = cleanup.stderr.strip() or cleanup.stdout.strip()
                 if cleanup.returncode != 0 and "no such container" not in cleanup_error.lower():
                     status = CheckStatus.ERROR
+                    classification = FailureClassification.UNKNOWN
                     stderr = f"{stderr}\nContainer cleanup failed: {cleanup_error}".strip()
             except (OSError, subprocess.SubprocessError) as exc:
                 status = CheckStatus.ERROR
+                classification = FailureClassification.UNKNOWN
                 stderr = f"{stderr}\nContainer cleanup failed: {exc}".strip()
 
         return DockerExecutionResult(
@@ -178,6 +205,23 @@ class DockerSandboxService:
             stdout[:1_000_000],
             stderr[:1_000_000],
             int((time.perf_counter() - started) * 1000),
+            classification,
+        )
+
+    @staticmethod
+    def _is_transient_docker_error(message: str) -> bool:
+        normalized = message.casefold()
+        return any(
+            marker in normalized
+            for marker in (
+                "connection refused",
+                "connection reset by peer",
+                "temporarily unavailable",
+                "i/o timeout",
+                "deadline exceeded",
+                "failed to start shim task",
+                "failed to create task",
+            )
         )
 
     @staticmethod

@@ -31,4 +31,5 @@ Use [roadmap.md](./roadmap.md) for implemented scope and readiness details.
 - recovery execution behind an additional safety gate
 - durable SQLAlchemy persistence for tasks and evidence
 - benchmark-based optimization acceptance
+- Docker-only baseline/candidate measurement with correctness and resource gates
 - human-gated release candidates

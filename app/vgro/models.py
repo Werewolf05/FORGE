@@ -62,6 +62,7 @@ class RecoveryAttemptStatus(str, Enum):
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
     ABORTED = "ABORTED"
+    BLOCKED = "BLOCKED"
 
 
 class SecurityFailureBehavior(str, Enum):
@@ -120,6 +121,7 @@ class VGROPolicyViolation(BaseModel):
 
 
 class RecoveryAttempt(BaseModel):
+    attempt_id: str | None = None
     task_id: str
     attempt_number: int = Field(ge=1)
     attempt_type: VGROAttemptType
@@ -127,6 +129,16 @@ class RecoveryAttempt(BaseModel):
     triggering_reason_codes: list[VGROReasonCode]
     result: RecoveryAttemptStatus
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    authorizing_decision_id: str | None = None
+    correlation_id: str = ""
+    provider_id: str | None = None
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    original_patch_id: str | None = None
+    resulting_patch_id: str | None = None
+    verification_report_id: str | None = None
+    subsequent_decision_id: str | None = None
+    failure_reason: str | None = None
     remaining_retry_budget: int = Field(ge=0)
     remaining_repair_budget: int = Field(ge=0)
 
@@ -139,6 +151,8 @@ class VGROEvidence(BaseModel):
     verification: VerificationReport | None = None
     recovery_attempts: list[RecoveryAttempt] = Field(default_factory=list)
     policy_violations: list[VGROPolicyViolation] = Field(default_factory=list)
+    remaining_retry_budget: int | None = Field(default=None, ge=0)
+    remaining_repair_budget: int | None = Field(default=None, ge=0)
 
 
 class VGRODecisionResult(BaseModel):
@@ -153,6 +167,9 @@ class VGRODecisionResult(BaseModel):
     remaining_retry_budget: int
     remaining_repair_budget: int
     human_approval_required: bool
+    evaluation_fingerprint: str = ""
+    decision_id: str | None = None
+    created_at: datetime | None = None
 
 
 class RecoveryAttemptRequest(BaseModel):
@@ -161,3 +178,8 @@ class RecoveryAttemptRequest(BaseModel):
     previous_decision: VGRODecision
     triggering_reason_codes: list[VGROReasonCode]
     result: RecoveryAttemptStatus
+    authorizing_decision_id: str | None = None
+    correlation_id: str = ""
+    original_patch_id: str | None = None
+    expected_patch_id: str | None = None
+    expected_report_id: str | None = None
