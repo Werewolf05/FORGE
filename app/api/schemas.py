@@ -6,6 +6,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
+from app.db.models import GenerationAttemptRecord
 from app.models.issue import IssueCreate, IssueRecord, RepositoryInspectionResult
 from app.models.task import (
     LifecycleStatus,
@@ -13,7 +14,7 @@ from app.models.task import (
     VerificationReport,
     WorktreeRecord,
 )
-from app.vgro.models import VGRODecisionResult
+from app.vgro.models import RecoveryAttempt, VGRODecisionResult
 
 TaskId = Annotated[str, Field(pattern=r"^task-[0-9a-f]{32}$")]
 
@@ -108,6 +109,19 @@ class PublicTask(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class TaskExecutionResponse(BaseModel):
+    task: PublicTask
+    patch: PatchArtifact | None = None
+    patch_history: list[PatchArtifact] = Field(default_factory=list)
+    verification: VerificationReport | None = None
+    verification_history: list[VerificationReport] = Field(default_factory=list)
+    latest_vgro_decision: VGRODecisionResult | None = None
+    generation_attempts: list[GenerationAttemptRecord] = Field(default_factory=list)
+    recovery_attempts: list[RecoveryAttempt] = Field(default_factory=list)
+    execution_events: list[dict[str, Any]] = Field(default_factory=list)
+    failure_explanation: str | None = None
+
+
 class PublicWorktree(BaseModel):
     task_id: TaskId
     repository_name: str
@@ -132,5 +146,10 @@ class TaskEvidenceResponse(BaseModel):
     task: PublicTask
     worktree: PublicWorktree | None = None
     patch: PatchArtifact | None = None
+    patch_history: list[PatchArtifact] = Field(default_factory=list)
     verification: VerificationReport | None = None
+    verification_history: list[VerificationReport] = Field(default_factory=list)
     latest_vgro_decision: VGRODecisionResult | None = None
+    generation_attempts: list[GenerationAttemptRecord] = Field(default_factory=list)
+    execution_events: list[dict[str, Any]] = Field(default_factory=list)
+    recovery_attempts: list[RecoveryAttempt] = Field(default_factory=list)

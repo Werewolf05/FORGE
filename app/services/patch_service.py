@@ -4,10 +4,18 @@ import hashlib
 import os
 import stat
 import subprocess
+import time
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
-from app.agent.base import AIProvider
+from app.agent.task_generation import (
+    RepositoryContextBuilder,
+    TaskGenerationError,
+    TaskGenerationProvider,
+    TaskProposal,
+)
+from app.db.models import GenerationAttemptRecord
 from app.models.issue import IssueCreate
 from app.models.task import EngineeringTask, PatchArtifact, WorktreeRecord
 from app.repository.git_evidence import changed_file_records, complete_git_diff
@@ -31,15 +39,19 @@ class PatchGenerationService:
 
     def __init__(
         self,
-        provider: AIProvider | None = None,
+        provider: TaskGenerationProvider | None = None,
         worktree_manager: WorktreeManager | None = None,
+        context_builder: RepositoryContextBuilder | None = None,
+        attempt_recorder: Callable[[GenerationAttemptRecord], None] | None = None,
     ) -> None:
         self.provider = provider
         self.worktree_manager = worktree_manager or WorktreeManager()
+        self.context_builder = context_builder or RepositoryContextBuilder()
+        self.attempt_recorder = attempt_recorder
 
     def generate_patch(self, issue: IssueCreate, task: EngineeringTask) -> PatchArtifact:
         if self.provider is None:
-            raise ValueError("Patch generation requires an AI provider implementation.")
+            raise TaskGenerationError("provider_unavailable", "No task-generation provider is configured.")
         if task.worktree_path is None:
             raise ValueError(f"Task '{task.task_id}' does not have a valid worktree.")
         worktree = WorktreeRecord(
@@ -49,21 +61,128 @@ class PatchGenerationService:
             base_commit_sha=task.base_commit_sha or "",
         )
         worktree_root = self.worktree_manager.validate_worktree(worktree)
-        proposal = self.provider.generate_patch_proposal(issue, task)
-        if proposal.get("status") == "rejected":
-            raise ValueError(f"Patch proposal rejected: {proposal.get('reason', 'Unknown reason')}")
-
-        changes = proposal.get("changes")
-        if not isinstance(changes, list) or not changes:
-            raise ValueError("Patch proposal does not contain any valid file changes.")
-        validated = self._validate_proposal(changes, worktree_root)
+        try:
+            context = self.context_builder.build(issue, task)
+        except TaskGenerationError as exc:
+            self._record_attempt(task, "context_failed", "not_generated", error_category=exc.category)
+            raise
+        provider_started = time.monotonic()
+        try:
+            raw_proposal = self.provider.generate_proposal(context)
+        except TaskGenerationError as exc:
+            exc.context_sha256 = str(context.metadata["context_sha256"])
+            exc.duration_ms = round((time.monotonic() - provider_started) * 1000)
+            rejected = exc.category == "malformed_response"
+            self._record_attempt(
+                task,
+                "proposal_rejected" if rejected else "provider_failed",
+                "rejected" if rejected else "not_generated",
+                duration_ms=exc.duration_ms,
+                context_sha256=exc.context_sha256,
+                error_category=exc.category,
+            )
+            raise
+        except Exception as exc:
+            duration_ms = round((time.monotonic() - provider_started) * 1000)
+            self._record_attempt(
+                task,
+                "provider_failed",
+                "not_generated",
+                duration_ms=duration_ms,
+                context_sha256=str(context.metadata["context_sha256"]),
+                error_category="provider_runtime",
+            )
+            raise TaskGenerationError(
+                "provider_runtime",
+                "Task-generation provider failed.",
+                context_sha256=str(context.metadata["context_sha256"]),
+                duration_ms=duration_ms,
+            ) from exc
+        generation_duration_ms = round((time.monotonic() - provider_started) * 1000)
+        if isinstance(raw_proposal, TaskProposal):
+            proposal_data = raw_proposal.model_dump()
+        elif isinstance(raw_proposal, Mapping):
+            proposal_data = dict(raw_proposal)
+        else:
+            self._record_attempt(
+                task,
+                "malformed_response",
+                "rejected",
+                duration_ms=generation_duration_ms,
+                context_sha256=str(context.metadata["context_sha256"]),
+                error_category="malformed_response",
+            )
+            raise TaskGenerationError(
+                "malformed_response",
+                "Task provider returned an unexpected response type.",
+                context_sha256=str(context.metadata["context_sha256"]),
+                duration_ms=generation_duration_ms,
+            )
+        try:
+            proposal = TaskProposal.model_validate(proposal_data)
+        except (TypeError, ValueError) as exc:
+            self._record_attempt(
+                task,
+                "proposal_rejected",
+                "rejected",
+                duration_ms=generation_duration_ms,
+                context_sha256=str(context.metadata["context_sha256"]),
+                error_category="proposal_validation",
+            )
+            raise TaskGenerationError(
+                "proposal_rejected",
+                "Task proposal failed strict validation.",
+                context_sha256=str(context.metadata["context_sha256"]),
+                duration_ms=generation_duration_ms,
+            ) from exc
+        try:
+            validated = self._validate_proposal(
+                [change.model_dump(exclude_none=True) for change in proposal.changes],
+                worktree_root,
+            )
+        except (TypeError, ValueError) as exc:
+            self._record_attempt(
+                task,
+                "proposal_rejected",
+                "rejected",
+                duration_ms=generation_duration_ms,
+                context_sha256=str(context.metadata["context_sha256"]),
+                error_category="patch_validation",
+            )
+            raise TaskGenerationError(
+                "proposal_rejected",
+                str(exc),
+                safe_message="Task proposal failed repository path or content validation.",
+                context_sha256=str(context.metadata["context_sha256"]),
+                duration_ms=generation_duration_ms,
+            ) from exc
         proposal_size = sum(
             len(change["content"].encode("utf-8"))
             for change in validated
             if isinstance(change.get("content"), str)
         )
         if proposal_size > self.max_patch_size_bytes:
-            raise ValueError("Patch exceeds the configured total patch-size limit.")
+            self._record_attempt(
+                task,
+                "proposal_rejected",
+                "rejected",
+                duration_ms=generation_duration_ms,
+                context_sha256=str(context.metadata["context_sha256"]),
+                error_category="patch_size",
+            )
+            raise TaskGenerationError(
+                "proposal_rejected",
+                "Patch exceeds the configured total patch-size limit.",
+                context_sha256=str(context.metadata["context_sha256"]),
+                duration_ms=generation_duration_ms,
+            )
+        self._record_attempt(
+            task,
+            "proposal_accepted",
+            "accepted",
+            duration_ms=generation_duration_ms,
+            context_sha256=str(context.metadata["context_sha256"]),
+        )
 
         snapshots: dict[str, tuple[bytes | None, int | None]] = {}
         created_directories: set[str] = set()
@@ -89,6 +208,11 @@ class PatchGenerationService:
                     if change["action"] == "rename"
                 ],
             )
+            if not diff_bytes or not file_changes:
+                raise TaskGenerationError(
+                    "proposal_rejected",
+                    "Task proposal did not produce any repository changes.",
+                )
             changed_files = sorted(
                 {
                     path
@@ -109,14 +233,46 @@ class PatchGenerationService:
 
         return PatchArtifact(
             task_id=task.task_id,
-            patch_id=f"patch-{task.task_id}",
+            patch_id=f"patch-{task.task_id}-{os.urandom(8).hex()}",
             patch_sha256=hashlib.sha256(diff_bytes).hexdigest(),
             patch_size=len(diff_bytes),
             diff=diff_bytes.decode("utf-8"),
             changed_files=changed_files,
             file_changes=file_changes,
             changed_file_hashes=file_hashes,
-            summary=str(proposal.get("summary", "Patch generated successfully.")),
+            summary=proposal.summary,
+            explanation=proposal.explanation,
+            provider_id=self.provider.identity,
+            provider_version=self.provider.version,
+            model_id=self.provider.model,
+            generation_duration_ms=generation_duration_ms,
+            context_sha256=str(context.metadata["context_sha256"]),
+        )
+
+    def _record_attempt(
+        self,
+        task: EngineeringTask,
+        execution_status: str,
+        proposal_outcome: str,
+        *,
+        duration_ms: int | None = None,
+        context_sha256: str | None = None,
+        error_category: str | None = None,
+    ) -> None:
+        if self.attempt_recorder is None or self.provider is None:
+            return
+        self.attempt_recorder(
+            GenerationAttemptRecord(
+                task_id=task.task_id,
+                provider_id=self.provider.identity,
+                provider_version=self.provider.version,
+                model_id=self.provider.model,
+                execution_status=execution_status,
+                duration_ms=duration_ms,
+                context_sha256=context_sha256,
+                proposal_outcome=proposal_outcome,
+                error_category=error_category,
+            )
         )
 
     def _validate_proposal(
@@ -129,8 +285,8 @@ class PatchGenerationService:
         for item in changes:
             if not isinstance(item, dict):
                 raise TypeError("Each change entry must be a dictionary.")
-            action = str(item.get("action", "modify")).lower()
-            if action not in {"create", "modify", "replace", "delete", "rename"}:
+            action = str(item.get("action", "")).lower()
+            if action not in {"create", "modify", "delete", "rename"}:
                 raise ValueError(f"Unsupported patch action '{action}'.")
             path = self._validate_target_path(str(item.get("path", "")), worktree_root)
             if path in touched:
@@ -170,6 +326,8 @@ class PatchGenerationService:
             content_bytes = content.encode("utf-8")
             if b"\x00" in content_bytes:
                 raise ValueError(f"Binary patch content is not supported: '{path}'.")
+            if action == "modify" and existing == content_bytes:
+                raise ValueError(f"Patch proposal does not change '{path}'.")
             if len(content_bytes) > self.max_file_size_bytes:
                 raise ValueError(f"Patch content for '{path}' exceeds the file-size limit.")
             change["content"] = content

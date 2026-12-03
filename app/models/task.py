@@ -60,6 +60,12 @@ class PatchArtifact(BaseModel):
     changed_file_hashes: dict[str, str] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     summary: str = ""
+    explanation: str = ""
+    provider_id: str = ""
+    provider_version: str = ""
+    model_id: str = ""
+    generation_duration_ms: int | None = None
+    context_sha256: str = ""
 
 
 class FailureClassification(str, Enum):

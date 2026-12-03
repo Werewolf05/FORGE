@@ -1,21 +1,23 @@
 # ASEP architecture
 
-## Milestones 2.1 and 3.0 scope
+## Milestones 2.1 through 4.6 scope
 
 The implementation supports issue intake, repository inspection, isolated patch creation,
-evidence-backed verification, and deterministic VGRO decisions. It does not execute
-repairs or retries, run benchmarks, persist across process restarts, or deploy.
+Docker-only verification, durable evidence, deterministic VGRO decisions, and bounded
+VGRO-authorized recovery. It does not run benchmarks or deploy.
 
 ## Components
 
 - **API:** Pydantic request/response models and thin FastAPI routes. An `AppServices` container is created at application startup and supplied through request dependencies.
-- **Task/evidence store:** Thread-safe in-memory storage keyed by UUID-based task IDs. Tasks, worktree records, patch artifacts, and verification reports cannot be stored under a different task ID.
+- **Task/evidence store:** SQLAlchemy Core persistence keyed by UUID-based task IDs. Additive migrations preserve existing schemas and support SQLite and configured PostgreSQL URLs. Task transitions and their events, applied patch snapshots, verification reports, recovery attempts, and decisions are committed transactionally; histories survive restarts.
 - **Worktree manager:** Rejects dirty source repositories, records the main repository and base SHA, and creates a detached per-task worktree under a private managed root. It registers worktrees without checkout and materializes Git objects without hooks or filters. Cleanup only removes a registered, clean worktree identified by its stored record; it never uses force removal.
-- **Patch engine:** Obtains a structured proposal from the mock provider; validates the entire proposal; uses directory file descriptors and no-follow opens for patch writes; and records the complete Git diff, changed paths, file hashes, and patch hash.
+- **Task-generation providers:** Planning uses its existing `AIProvider`; patch generation uses a separate `TaskGenerationProvider`. The production default is `UnavailableTaskGenerationProvider`. `MockTaskGenerationProvider` only returns explicit task mappings and is not a general-purpose generator. The optional Copilot SDK adapter returns a strict `TaskProposal`; it never applies changes or controls verification/VGRO.
+- **Repository context:** A deterministic builder reads bounded UTF-8 files from the isolated worktree, ranks paths against task keywords, excludes secrets, generated/vendor/dependency/cache/VCS content and binary files, redacts common credential patterns, and records only file count, byte count, and a context hash. It does not submit the whole repository.
+- **Patch engine:** Obtains a structured proposal from the selected task-generation provider; validates the complete proposal; uses directory file descriptors and no-follow opens for patch writes; and records the complete Git diff, changed paths, file hashes, patch hash, provider/model, duration, and context hash.
 - **Verification engine:** Collects Git integrity and path evidence, then invokes pytest, Ruff, and mypy only through the configured Docker sandbox service. Git metadata commands run on the host; repository test/lint/type-check code does not.
 - **Docker sandbox:** Uses a locally built, digest-pinned verification image, network isolation, a read-only container root, a read/write mount of only the task worktree, Fedora SELinux relabeling, non-root UID, resource caps, timeouts, output capture, and forced container cleanup.
 - **VGRO domain:** `app/vgro/decision_engine.py` evaluates typed task, worktree, patch, verification, policy-violation, and recovery-attempt evidence. It has no FastAPI, Docker, Git, or AI-provider dependency. The API supplies evidence from the task-scoped store and persists the resulting decision.
-- **Recovery tracker:** A thread-safe in-memory tracker records bounded RETRY/REPAIR attempts and remaining budgets. It only records attempts; it does not start execution.
+- **Recovery tracker:** Persists bounded RETRY/REPAIR attempts and remaining budgets. The task-execution route only starts a retry or repair when the latest VGRO decision explicitly authorizes it. Repair proposals receive bounded failure check names/classifications, run only in the isolated worktree, and are reverified before VGRO reevaluates.
 
 ## VGRO decision flow
 
@@ -87,14 +89,47 @@ No skipped or inconclusive check can make a task verified.
 
 Patch proposal errors produce `REJECTED` or `FAILED`, never a successful task status. Responses omit absolute repository/worktree paths. Task evidence includes the worktree base SHA and repository name without exposing the host directory.
 
+`GET /api/v1/task-generation/status` reports the selected task provider and availability.
+`POST /api/v1/tasks/execute` orchestrates task generation, patch application, Docker
+verification, VGRO evaluation, and authorized recovery. Task/evidence APIs expose safe
+provider identity, model, stage, proposal state, failures, patch/report histories,
+recovery attempts, and decision explanations. The default database is
+`~/.local/share/asep/asep.sqlite3`; `ASEP_DATABASE_URL` selects another SQLAlchemy URL.
+The `frontend/` directory contains a React/TypeScript dashboard for current task
+submission/history, task evidence and diffs, repository inspection, VGRO decisions,
+and read-only backend status. Repository administration and research/experiment pages
+are not implemented.
+
+## Copilot SDK boundary
+
+The optional adapter creates a fresh `CopilotClient(mode="empty")` for a request. It
+creates a session with an empty tool allowlist and disables config discovery, skills,
+file hooks, host Git operations, MCP, and plugins. The session returns a Pydantic
+`TaskProposal` response schema; ASEP independently validates it and still owns the
+isolated patch, Docker verification, and VGRO decision. SDK session and client
+lifecycles are closed after each request. Authentication uses the SDK's local
+authentication behavior; no credentials are persisted or included in context.
+
+Automated tests use fake SDK responses and never issue a live Copilot request. To
+explicitly perform a live smoke test, configure `ASEP_TASK_PROVIDER=copilot-sdk` and
+run:
+
+```bash
+ASEP_COPILOT_SMOKE_TEST=1 python -m app.agent.copilot_smoke
+```
+
+The smoke command is opt-in and may consume Copilot usage. It only requests and
+validates a proposal; it does not apply or verify a patch. Do not treat mocked tests or
+the smoke request alone as proof of autonomous coding capability.
+
 ## Known limitations
 
-- Task and evidence storage is in memory and is lost on process restart.
-- The mock provider emits deterministic demonstration proposals; it is not repository-aware code synthesis.
+- The planning mock emits deterministic plans; task-generation mocks only return explicit
+  proposal mappings and are not repository-aware code synthesis.
 - Verification results depend on the exact locally built image tag. ASEP will not pull or substitute an image when it is missing.
 - Docker daemon access remains a host trust boundary. The platform controls container restrictions but cannot contain a compromised Docker daemon or host kernel.
-- The task store retains only the latest VGRO decision in memory; restart loses the
-  decision and recovery-attempt history.
-- Recovery decisions are recommendations only. Retry/repair execution, benchmark
-  collection, and optimization are not implemented.
+- Only explicitly classified transient/correctness failures can enter retry/repair;
+  ordinary unknown failures require human review. Benchmarking and optimization
+  execution are not implemented.
+- Real Copilot requests remain opt-in. Automated tests use mocked SDK responses.
 - No patch commits, merges, push, release, or automatic deployment are implemented.

@@ -18,6 +18,12 @@ class Settings(BaseModel):
         default_factory=lambda: ["/tmp", "/home"],
     )
     issue_max_length: int = Field(default=12000)
+    task_provider: str = Field(default="unavailable")
+    task_model: str = Field(default="auto", min_length=1, max_length=100)
+    task_timeout_seconds: int = Field(default=60, gt=0, le=300)
+    database_url: str = Field(default_factory=lambda: _default_database_url())
+    api_token: str | None = Field(default=None, min_length=32)
+    api_rate_limit_per_minute: int = Field(default=60, gt=0, le=10000)
 
 
 def load_settings() -> Settings:
@@ -28,6 +34,12 @@ def load_settings() -> Settings:
         debug=os.getenv("ASEP_DEBUG", "false").lower() == "true",
         allowed_repository_roots=parsed_roots if parsed_roots else ["/tmp", "/home"],
         issue_max_length=int(os.getenv("ASEP_ISSUE_MAX_LENGTH", "12000")),
+        task_provider=os.getenv("ASEP_TASK_PROVIDER", "unavailable").strip().lower(),
+        task_model=os.getenv("ASEP_TASK_MODEL", "auto").strip(),
+        task_timeout_seconds=int(os.getenv("ASEP_TASK_TIMEOUT_SECONDS", "60")),
+        database_url=os.getenv("ASEP_DATABASE_URL", _default_database_url()),
+        api_token=os.getenv("ASEP_API_TOKEN") or None,
+        api_rate_limit_per_minute=int(os.getenv("ASEP_API_RATE_LIMIT_PER_MINUTE", "60")),
     )
 
 
@@ -39,3 +51,8 @@ def normalize_repo_roots(paths: Sequence[str] | None = None) -> list[Path]:
         if candidate not in normalized:
             normalized.append(candidate)
     return normalized
+
+
+def _default_database_url() -> str:
+    database_path = Path.home() / ".local" / "share" / "asep" / "asep.sqlite3"
+    return f"sqlite:///{database_path}"

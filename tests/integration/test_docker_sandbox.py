@@ -4,17 +4,16 @@ import subprocess
 import uuid
 from pathlib import Path
 from shutil import copytree, ignore_patterns
-from typing import Any
 
 import pytest
 
-from app.agent.base import AIProvider
 from app.models.issue import IssueCreate
 from app.models.task import CheckStatus, EngineeringTask, LifecycleStatus, ReportStatus
 from app.services.docker_service import DockerSandboxService
 from app.services.patch_service import PatchGenerationService
 from app.services.verification_service import VerificationService
 from app.services.worktree_manager import WorktreeManager
+from tests.fixtures.task_generation import StaticTaskGenerationProvider
 
 pytestmark = pytest.mark.docker_integration
 
@@ -93,23 +92,19 @@ def test_actual_verification_service_runs_all_checks_in_docker(tmp_path: Path) -
         capture_output=True,
     )
 
-    class Provider(AIProvider):
-        def generate_plan(self, issue: IssueCreate, repo_context: Any) -> dict[str, Any]:
-            return {}
-
-        def generate_patch_proposal(
-            self, issue: IssueCreate, task: EngineeringTask
-        ) -> dict[str, Any]:
-            return {
-                "status": "accepted",
+    class Provider(StaticTaskGenerationProvider):
+        def __init__(self) -> None:
+            super().__init__({
+                "summary": "integration fixture",
+                "explanation": "Static fixture used only by the Docker integration test.",
                 "changes": [
                     {
-                        "path": "app/generated.py",
+                        "path": "app/new_module.py",
                         "action": "create",
                         "content": "VALUE = 2\n",
                     }
                 ],
-            }
+            })
 
     task_id = f"task-{uuid.uuid4().hex}"
     worktrees = WorktreeManager(str(tmp_path / "worktrees"))
@@ -170,15 +165,11 @@ def test_actual_verification_service_runs_asep_suite_in_docker(tmp_path: Path) -
         capture_output=True,
     )
 
-    class Provider(AIProvider):
-        def generate_plan(self, issue: IssueCreate, repo_context: Any) -> dict[str, Any]:
-            return {}
-
-        def generate_patch_proposal(
-            self, issue: IssueCreate, task: EngineeringTask
-        ) -> dict[str, Any]:
-            return {
-                "status": "accepted",
+    class Provider(StaticTaskGenerationProvider):
+        def __init__(self) -> None:
+            super().__init__({
+                "summary": "integration fixture",
+                "explanation": "Static fixture used only by the Docker integration test.",
                 "changes": [
                     {
                         "path": "integration_marker.py",
@@ -186,7 +177,7 @@ def test_actual_verification_service_runs_asep_suite_in_docker(tmp_path: Path) -
                         "content": "MARKER = 'verified'\n",
                     }
                 ],
-            }
+            })
 
     task_id = f"task-{uuid.uuid4().hex}"
     worktrees = WorktreeManager(str(tmp_path / "asep-worktrees"))

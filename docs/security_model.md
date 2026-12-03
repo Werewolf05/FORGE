@@ -6,6 +6,7 @@
 - Worktrees are registered with checkout disabled, then populated from Git objects without running repository hooks, smudge/clean filters, or checkout commands. Host Git is invoked with global/system configuration isolated, local filter drivers neutralized, and filesystem-monitor hooks disabled.
 - The task worktree is the only writable host path mounted into verification. The host executes Git metadata operations only; pytest, Ruff, and mypy run inside Docker.
 - The Docker CLI/daemon and host kernel are trusted infrastructure. Container controls reduce exposure but do not protect against a compromised daemon or kernel.
+- `ASEP_API_TOKEN`, when configured, protects API routes with bearer authentication. Health and readiness routes remain public. Rate limiting is in-process and should be combined with a trusted ingress/proxy for multi-worker or public deployments.
 
 ## Docker-enforced verification
 
@@ -33,7 +34,7 @@ The container uses a digest-pinned Python base image and pinned Python dependenc
 
 Patch SHA-256 is checked against the actual worktree diff. Changed paths are independently read from Git status and checked for path escape/symlink conditions; existing changed files are hashed. Mandatory checks have `PASS`, `FAIL`, `ERROR`, or `SKIPPED` outcomes. Overall `VERIFIED` is possible only when every mandatory check actually executed and passed. Missing prerequisites produce `BLOCKED`; missing/inconclusive evidence produces `INCOMPLETE`; an executed failed mandatory check produces `FAILED`.
 
-Task, worktree, patch, and verification evidence are retained in a task-ID-scoped in-memory store. API responses omit absolute host paths. This is not durable storage: restarting the service loses the in-memory evidence.
+Task, worktree, patch, and verification evidence are retained in SQLAlchemy-backed tables and additive migrations. Patch and verification histories are persisted, and API responses omit absolute host paths. SQLite is the default; PostgreSQL requires its configured driver and has not been integration-tested in this checkout.
 
 ## VGRO decision gate
 
@@ -57,8 +58,8 @@ explicit `RECOVERABLE_CORRECTNESS` classification with repair budget permits a
 `REPAIR` recommendation. `RETRY` requires an explicit
 `TRANSIENT_INFRASTRUCTURE` classification and retry budget. Unknown or conflicting
 classifications require human review. Defaults permit at most one retry and one
-repair; attempts are recorded in a task-scoped in-memory tracker and cannot exceed
-policy budgets.
+repair; attempts are recorded transactionally in the SQL-backed recovery history and
+cannot exceed policy budgets.
 
 Every decision records a policy version, reason codes, human-readable reasons,
 evidence references, remaining budgets, and human-approval requirement. Evaluation

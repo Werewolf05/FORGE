@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 
 from app.vgro.models import (
     RecoveryAttempt,
@@ -11,13 +12,24 @@ from app.vgro.models import (
 
 
 class RecoveryAttemptTracker:
-    """Thread-safe in-memory record of explicitly started recovery attempts."""
+    """Thread-safe record of explicitly started, policy-bounded recovery attempts."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        attempt_loader: Callable[[str], list[RecoveryAttempt]] | None = None,
+        attempt_writer: Callable[[RecoveryAttemptRequest, VGROPolicy], RecoveryAttempt] | None = None,
+    ) -> None:
         self._attempts: dict[str, list[RecoveryAttempt]] = {}
         self._lock = threading.RLock()
+        self._attempt_loader = attempt_loader
+        self._attempt_writer = attempt_writer
 
     def list_attempts(self, task_id: str) -> list[RecoveryAttempt]:
+        if self._attempt_loader is not None:
+            return [
+                attempt.model_copy(deep=True)
+                for attempt in self._attempt_loader(task_id)
+            ]
         with self._lock:
             return [
                 attempt.model_copy(deep=True)
@@ -35,6 +47,8 @@ class RecoveryAttemptTracker:
             raise ValueError("A recovery attempt requires at least one triggering reason.")
 
         with self._lock:
+            if self._attempt_writer is not None:
+                return self._attempt_writer(request, policy).model_copy(deep=True)
             attempts = self._attempts.setdefault(request.task_id, [])
             type_count = sum(
                 attempt.attempt_type == request.attempt_type for attempt in attempts

@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from app.agent.base import AIProvider
+from app.agent.task_generation import TaskGenerationError, UnavailableTaskGenerationProvider
 from app.models.issue import IssueCreate
 from app.models.task import (
     CheckStatus,
@@ -23,6 +23,7 @@ from app.services.patch_service import PatchGenerationService
 from app.services.task_service import TaskService
 from app.services.verification_service import VerificationService
 from app.services.worktree_manager import WorktreeManager
+from tests.fixtures.task_generation import StaticTaskGenerationProvider
 
 
 def _task_id() -> str:
@@ -60,17 +61,15 @@ def _make_task(repo: Path, manager: WorktreeManager) -> EngineeringTask:
     )
 
 
-class StaticProvider(AIProvider):
+class StaticProvider(StaticTaskGenerationProvider):
     def __init__(self, changes: list[dict[str, Any]]) -> None:
-        self.changes = changes
-
-    def generate_plan(self, issue: IssueCreate, repository: Any) -> dict[str, Any]:
-        return {}
-
-    def generate_patch_proposal(
-        self, issue: IssueCreate, task: EngineeringTask
-    ) -> dict[str, Any]:
-        return {"status": "accepted", "changes": self.changes, "summary": "test patch"}
+        super().__init__(
+            {
+                "summary": "test patch",
+                "explanation": "A test-only deterministic proposal.",
+                "changes": changes,
+            }
+        )
 
 
 class StubDocker:
@@ -135,6 +134,54 @@ def test_worktree_manager_creates_and_cleans_up_safely(tmp_path: Path) -> None:
     assert record.base_commit_sha
     assert manager.cleanup_worktree(record) is True
     assert not Path(record.worktree_path).exists()
+
+
+def test_unavailable_task_provider_fails_without_generating_a_patch(tmp_path: Path) -> None:
+    repo = _create_git_repo(tmp_path)
+    manager = WorktreeManager(str(tmp_path / "worktrees"))
+    task = _make_task(repo, manager)
+    source = Path(task.worktree_path or "", "service.py")
+
+    with pytest.raises(TaskGenerationError) as error:
+        PatchGenerationService(UnavailableTaskGenerationProvider(), manager).generate_patch(
+            IssueCreate(title="Fix logic", description="Harden input handling."),
+            task,
+        )
+
+    assert error.value.category == "provider_unavailable"
+    assert source.read_text(encoding="utf-8") == "value = 1\n"
+
+
+def test_noop_modification_is_rejected(tmp_path: Path) -> None:
+    repo = _create_git_repo(tmp_path)
+    manager = WorktreeManager(str(tmp_path / "worktrees"))
+    task = _make_task(repo, manager)
+    service = PatchGenerationService(
+        StaticProvider([{"path": "service.py", "action": "modify", "content": "value = 1\n"}]),
+        manager,
+    )
+    with pytest.raises(ValueError, match="does not change"):
+        service.generate_patch(
+            IssueCreate(title="Fix logic", description="Harden input handling."),
+            task,
+        )
+
+
+def test_unexpected_provider_response_type_is_rejected(tmp_path: Path, monkeypatch) -> None:
+    repo = _create_git_repo(tmp_path)
+    manager = WorktreeManager(str(tmp_path / "worktrees"))
+    task = _make_task(repo, manager)
+    provider = StaticProvider([{"path": "new.py", "action": "create", "content": "value = 1\n"}])
+    monkeypatch.setattr(provider, "generate_proposal", lambda context: None)
+    service = PatchGenerationService(provider, manager)
+
+    with pytest.raises(TaskGenerationError) as error:
+        service.generate_patch(
+            IssueCreate(title="Fix logic", description="Harden input handling."),
+            task,
+        )
+
+    assert error.value.category == "malformed_response"
 
 
 def test_worktree_creation_does_not_run_repository_hooks_or_filters(
@@ -675,3 +722,89 @@ def test_task_service_retrieves_patch_and_verification_evidence(tmp_path: Path) 
     assert service.get_verification_report(task.task_id).status == ReportStatus.BLOCKED
     with pytest.raises(KeyError):
         service.get_patch(_task_id())
+
+
+def test_task_evidence_and_recovery_survive_database_restart(tmp_path: Path) -> None:
+    from app.db.models import GenerationAttemptRecord
+    from app.models.task import CheckStatus, VerificationCheck
+    from app.vgro.decision_engine import VGRODecisionEngine
+    from app.vgro.models import (
+        RecoveryAttemptRequest,
+        RecoveryAttemptStatus,
+        VGROAttemptType,
+        VGRODecision,
+        VGROEvidence,
+        VGROPolicy,
+        VGROReasonCode,
+    )
+
+    url = f"sqlite:///{tmp_path / 'restart.sqlite3'}"
+    service = TaskService(url)
+    task = service.create_task("restart", "Persist execution evidence across restarts.", str(tmp_path))
+    first_patch = PatchArtifact(
+        task_id=task.task_id,
+        patch_id=f"patch-{task.task_id}-first",
+        patch_sha256="a" * 64,
+        patch_size=0,
+        diff="",
+    )
+    second_patch = first_patch.model_copy(
+        update={"patch_id": f"patch-{task.task_id}-second", "patch_sha256": "b" * 64}
+    )
+    first_report = VerificationReport(
+        task_id=task.task_id,
+        status=ReportStatus.FAILED,
+        summary="First verification failed.",
+        checks=[
+            VerificationCheck(
+                check_id="docker-pytest",
+                check_name="pytest",
+                command=["pytest"],
+                status=CheckStatus.FAIL,
+            )
+        ],
+    )
+    second_report = first_report.model_copy(
+        update={"status": ReportStatus.VERIFIED, "summary": "Recovered and verified."}
+    )
+    service.store_patch(task.task_id, first_patch)
+    service.store_patch(task.task_id, second_patch)
+    service.store_verification_report(task.task_id, first_report)
+    service.store_verification_report(task.task_id, second_report)
+    service.store_generation_attempt(
+        GenerationAttemptRecord(
+            task_id=task.task_id,
+            provider_id="test-fixture",
+            provider_version="1",
+            model_id="deterministic",
+            execution_status="proposal_accepted",
+            proposal_outcome="accepted",
+        )
+    )
+    policy = VGROPolicy()
+    service.store_recovery_attempt(
+        RecoveryAttemptRequest(
+            task_id=task.task_id,
+            attempt_type=VGROAttemptType.RETRY,
+            previous_decision=VGRODecision.RETRY,
+            triggering_reason_codes=[VGROReasonCode.TRANSIENT_INFRASTRUCTURE_FAILURE],
+            result=RecoveryAttemptStatus.SUCCEEDED,
+        ),
+        policy,
+    )
+    decision = VGRODecisionEngine().evaluate(
+        VGROEvidence(task_id=task.task_id, task=task, patch=second_patch, verification=second_report),
+        policy,
+    )
+    service.store_vgro_decision(task.task_id, decision)
+    service.database.dispose()
+
+    restored = TaskService(url)
+    assert restored.get_task(task.task_id).task_id == task.task_id
+    assert restored.get_patch(task.task_id).patch_id == second_patch.patch_id
+    assert len(restored.list_patch_history(task.task_id)) == 2
+    assert restored.get_verification_report(task.task_id).status == ReportStatus.VERIFIED
+    assert len(restored.list_verification_history(task.task_id)) == 2
+    assert restored.list_generation_attempts(task.task_id)[0].provider_id == "test-fixture"
+    assert restored.list_recovery_attempts(task.task_id)[0].result == RecoveryAttemptStatus.SUCCEEDED
+    assert restored.get_latest_vgro_decision(task.task_id).decision == decision.decision

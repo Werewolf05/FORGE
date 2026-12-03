@@ -14,6 +14,7 @@ dependencies = [
     "sqlalchemy>=2.0.0",
     "uvicorn>=0.30.0",
     "python-dotenv>=1.0.0",
+    "psycopg[binary]>=3.2.0",
 ]
 
 [project.optional-dependencies]
@@ -39,3 +40,7 @@ python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 strict = false
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+exclude = ["tests*", "frontend*"]
