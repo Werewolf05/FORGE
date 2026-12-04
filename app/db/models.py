@@ -29,16 +29,36 @@ class Base(DeclarativeBase):
 
 class TaskRecord(Base):
     __tablename__ = "tasks"
+    __table_args__ = (
+        Index(
+            "ix_tasks_queue_schedule",
+            "queue_state",
+            "available_at",
+            "queue_priority",
+            "created_at",
+        ),
+    )
 
     task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     repository_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    owner_id: Mapped[str] = mapped_column(String(128), default="local", nullable=False)
     status: Mapped[str] = mapped_column(String(64), default="CREATED", nullable=False)
+    queue_state: Mapped[str] = mapped_column(String(32), default="QUEUED", nullable=False)
+    queue_priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cancellation_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
     worktree_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     base_commit_sha: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
-    task_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    task_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSON, default=dict, nullable=False
+    )
 
     worktree: Mapped[WorktreeRecordDb | None] = relationship(back_populates="task")
     patches: Mapped[list[PatchArtifactRecord]] = relationship(back_populates="task")
@@ -47,6 +67,78 @@ class TaskRecord(Base):
     experiments: Mapped[list[ExperimentRunRecord]] = relationship(back_populates="task")
     recovery_attempts: Mapped[list[RecoveryAttemptRecord]] = relationship(back_populates="task")
     budget: Mapped[TaskBudgetRecord | None] = relationship(back_populates="task")
+    execution_attempts: Mapped[list[ExecutionAttemptRecord]] = relationship(back_populates="task")
+    dependencies: Mapped[list[TaskDependencyRecord]] = relationship(
+        foreign_keys="TaskDependencyRecord.task_id", back_populates="task"
+    )
+
+
+class ExecutionAttemptRecord(Base):
+    __tablename__ = "execution_attempts"
+    __table_args__ = (
+        UniqueConstraint("task_id", "attempt_number", name="uq_execution_task_attempt"),
+        CheckConstraint("attempt_number > 0", name="ck_execution_attempt_positive"),
+        CheckConstraint(
+            "status IN ('RUNNING', 'COMPLETED', 'FAILED', 'ABANDONED')",
+            name="ck_execution_status",
+        ),
+        Index(
+            "uq_execution_active_task",
+            "task_id",
+            unique=True,
+            sqlite_where=text("status = 'RUNNING'"),
+            postgresql_where=text("status = 'RUNNING'"),
+        ),
+        Index("ix_execution_lease_expiry", "status", "lease_expires_at"),
+    )
+
+    execution_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.task_id"), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    heartbeat_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    task: Mapped[TaskRecord] = relationship(back_populates="execution_attempts")
+
+
+class TaskDependencyRecord(Base):
+    __tablename__ = "task_dependencies"
+    __table_args__ = (
+        CheckConstraint("task_id != depends_on_task_id", name="ck_task_dependency_not_self"),
+        UniqueConstraint("task_id", "depends_on_task_id", name="uq_task_dependency"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.task_id"), nullable=False)
+    depends_on_task_id: Mapped[str] = mapped_column(ForeignKey("tasks.task_id"), nullable=False)
+    task: Mapped[TaskRecord] = relationship(foreign_keys=[task_id], back_populates="dependencies")
+
+
+class WorkerRecord(Base):
+    __tablename__ = "workers"
+
+    worker_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    capacity: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_heartbeat_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class QueueLockRecord(Base):
+    __tablename__ = "queue_locks"
+
+    lock_id: Mapped[str] = mapped_column(String(32), primary_key=True)
 
 
 class WorktreeRecordDb(Base):
@@ -57,7 +149,9 @@ class WorktreeRecordDb(Base):
     original_repository_path: Mapped[str] = mapped_column(String(1024), nullable=False)
     worktree_path: Mapped[str] = mapped_column(String(1024), nullable=False)
     base_commit_sha: Mapped[str] = mapped_column(String(128), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
     dirty_repository: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     cleanup_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
@@ -83,7 +177,9 @@ class PatchArtifactRecord(Base):
     changed_files: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     file_changes: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
     changed_file_hashes: Mapped[dict[str, str]] = mapped_column(JSON, default=dict, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
     summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
 
     task: Mapped[TaskRecord] = relationship(back_populates="patches")
@@ -103,7 +199,9 @@ class VerificationReportRecord(Base):
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
-    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    generated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
     docker_available: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     image_available: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
@@ -125,14 +223,18 @@ class VerificationCheckRecord(Base):
     check_name: Mapped[str] = mapped_column(String(255), nullable=False)
     command: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
-    failure_classification: Mapped[str] = mapped_column(String(64), default="UNKNOWN", nullable=False)
+    failure_classification: Mapped[str] = mapped_column(
+        String(64), default="UNKNOWN", nullable=False
+    )
     commands: Mapped[list[list[str]]] = mapped_column(JSON, default=list, nullable=False)
     mandatory: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     stdout: Mapped[str] = mapped_column(Text, default="", nullable=False)
     stderr: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
 
     report: Mapped[VerificationReportRecord] = relationship(back_populates="checks")
 
@@ -154,7 +256,9 @@ class VGRODecisionRecord(Base):
     remaining_repair_budget: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     human_approval_required: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     evaluation_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
 
     task: Mapped[TaskRecord] = relationship(back_populates="decisions")
 
@@ -178,6 +282,7 @@ class RecoveryAttemptRecord(Base):
             "task_id",
             unique=True,
             sqlite_where=text("result = 'STARTED'"),
+            postgresql_where=text("result = 'STARTED'"),
         ),
     )
 
@@ -188,7 +293,9 @@ class RecoveryAttemptRecord(Base):
     previous_decision: Mapped[str] = mapped_column(String(32), nullable=False)
     triggering_reason_codes: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     result: Mapped[str] = mapped_column(String(32), nullable=False)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
     authorizing_decision_id: Mapped[str | None] = mapped_column(
         ForeignKey("vgro_decisions.decision_id"), nullable=True
     )
@@ -221,7 +328,9 @@ class TaskBudgetRecord(Base):
     task_id: Mapped[str] = mapped_column(ForeignKey("tasks.task_id"), primary_key=True)
     retry_remaining: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     repair_remaining: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
 
     task: Mapped[TaskRecord] = relationship(back_populates="budget")
 
@@ -234,9 +343,13 @@ class ExperimentRunRecord(Base):
     task_id: Mapped[str] = mapped_column(ForeignKey("tasks.task_id"), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="PENDING", nullable=False)
-    experiment_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict, nullable=False)
+    experiment_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSON, default=dict, nullable=False
+    )
     evaluation_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     task: Mapped[TaskRecord] = relationship(back_populates="experiments")

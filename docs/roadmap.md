@@ -58,7 +58,7 @@ Implemented:
 - Task-scoped APIs for evidence histories, decisions, recovery state/attempts, and experiments
 - SQLite restart, migration, transaction rollback, budget concurrency, and API persistence tests
 
-The database URL is configurable with `ASEP_DATABASE_URL`; SQLite is the only supported
+The database URL is configurable with `ASEP_DATABASE_URL`; SQLite is the default and PostgreSQL is supported with the optional `psycopg` driver.
 backend at this milestone. Experiment records have a lifecycle but do not run benchmark
 or optimization workloads.
 
@@ -118,8 +118,23 @@ Implemented:
 The benchmark is simulated evidence evaluation except for existing Docker integration tests.
 It does not claim model quality or real-provider performance.
 
+## Milestone 4.4: repository-grounded task generation
+
+Implemented:
+
+- separate task-generation provider contract, safe bounded repository context, and strict
+  structured proposal validation
+- unavailable default, explicit fixture-only mock proposals, and optional Copilot SDK adapter
+- execution-service integration through managed worktrees, Docker verification, persistence,
+  VGRO, and existing bounded recovery authorization
+- provider availability and safe generation outcomes exposed to the API and dashboard
+- deterministic security/provider tests and an opt-in live-provider smoke-test command
+
+No live Copilot request is made by tests or normal application startup. Provider authentication
+and real-world model quality remain unverified; an unavailable provider fails closed.
+
 ## Later milestones
 
 - benchmarks and optimization evidence
-- PostgreSQL backend and multi-process/multi-host coordination
+- multi-process/multi-host coordination
 - release-candidate review and explicit human approval

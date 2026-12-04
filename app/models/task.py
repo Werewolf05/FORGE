@@ -28,7 +28,11 @@ class EngineeringTask(BaseModel):
     title: str
     description: str
     repository_path: str
+    owner_id: str = "local"
     status: LifecycleStatus = LifecycleStatus.CREATED
+    queue_state: str = "QUEUED"
+    queue_priority: int = 0
+    cancellation_requested: bool = False
     worktree_path: str | None = None
     base_commit_sha: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

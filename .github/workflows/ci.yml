@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: asep_test
+          POSTGRES_USER: asep
+          POSTGRES_PASSWORD: asep_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U asep -d asep_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      ASEP_TEST_POSTGRES_URL: postgresql+psycopg://asep:asep_test_password@localhost:5432/asep_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -e '.[dev,postgres]'
+      - run: pytest -q
+      - run: ruff check app tests
+      - run: mypy app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm test
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: frontend
+
+  docker-compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: |
+          mkdir -p secrets
+          printf 'ci_test_password\n' > secrets/postgres_password
+          printf 'postgresql+psycopg://asep:ci_test_password@db:5432/asep\n' > secrets/database_url
+          printf '{"ci":"ci-test-token-with-at-least-32-characters"}\n' > secrets/api_tokens.json
+          chmod 600 secrets/*
+      - run: docker compose config -q
+      - run: docker compose build
+      - run: |
+          docker compose up -d
+          trap 'docker compose down -v' EXIT
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8080/readyz; then break; fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:8080/readyz
+          task_id=$(docker compose exec -T backend python -c \
+            'from app.db.database import DatabaseManager; from app.services.task_service import TaskService; d=DatabaseManager.from_env(); print(TaskService(d).create_task("compose restart check", "persistent data test", "/repo").task_id); d.close()')
+          docker compose restart backend
+          for attempt in $(seq 1 30); do
+            if docker compose exec -T backend python -c \
+              "from app.db.database import DatabaseManager; from app.services.task_service import TaskService; d=DatabaseManager.from_env(); TaskService(d).get_task('$task_id'); d.close()"; then break; fi
+            sleep 2
+          done
+          docker compose exec -T backend python -c \
+            "from app.db.database import DatabaseManager; from app.services.task_service import TaskService; d=DatabaseManager.from_env(); TaskService(d).get_task('$task_id'); d.close()"

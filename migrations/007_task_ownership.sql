@@ -1,0 +1,1 @@
+ALTER TABLE tasks ADD COLUMN owner_id VARCHAR(128) NOT NULL DEFAULT 'local';

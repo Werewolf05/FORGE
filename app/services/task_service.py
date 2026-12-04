@@ -58,6 +58,42 @@ class ExperimentRun:
             completed_at=_utc_datetime(record.completed_at),
         )
 
+
+@dataclass(frozen=True)
+class ExecutionAttempt:
+    execution_id: str
+    task_id: str
+    attempt_number: int
+    worker_id: str
+    status: str
+    started_at: datetime
+    heartbeat_at: datetime
+    lease_expires_at: datetime
+    finished_at: datetime | None
+    failure_reason: str | None
+
+    @classmethod
+    def from_record(cls, record: Any) -> ExecutionAttempt:
+        return cls(
+            execution_id=record.execution_id,
+            task_id=record.task_id,
+            attempt_number=record.attempt_number,
+            worker_id=record.worker_id,
+            status=record.status,
+            started_at=_utc_datetime(record.started_at),
+            heartbeat_at=_utc_datetime(record.heartbeat_at),
+            lease_expires_at=_utc_datetime(record.lease_expires_at),
+            finished_at=_utc_datetime(record.finished_at),
+            failure_reason=record.failure_reason,
+        )
+
+
+@dataclass(frozen=True)
+class QueueClaim:
+    task: EngineeringTask
+    execution: ExecutionAttempt
+
+
 _TRANSITIONS: dict[LifecycleStatus, set[LifecycleStatus]] = {
     LifecycleStatus.CREATED: {
         LifecycleStatus.WORKTREE_READY,
@@ -98,8 +134,11 @@ _TRANSITIONS: dict[LifecycleStatus, set[LifecycleStatus]] = {
 class TaskService:
     """Task/evidence facade with optional durable SQLAlchemy-backed storage."""
 
-    def __init__(self, database: DatabaseManager | None = None) -> None:
+    def __init__(self, database: DatabaseManager | None = None, max_crash_retries: int = 2) -> None:
         self.database = database
+        if not 0 <= max_crash_retries <= 5:
+            raise ValueError("Queue crash retries must be between zero and five.")
+        self.max_crash_retries = max_crash_retries
         self._tasks: dict[str, EngineeringTask] = {}
         self._worktrees: dict[str, WorktreeRecord] = {}
         self._patches: dict[str, PatchArtifact] = {}
@@ -110,13 +149,16 @@ class TaskService:
         self._decision_history: dict[str, list[VGRODecisionResult]] = {}
         self._lock = threading.RLock()
 
-    def create_task(self, title: str, description: str, repository_path: str) -> EngineeringTask:
+    def create_task(
+        self, title: str, description: str, repository_path: str, owner_id: str = "local"
+    ) -> EngineeringTask:
         with self._lock:
             task = EngineeringTask(
                 task_id=f"task-{uuid.uuid4().hex}",
                 title=title,
                 description=description,
                 repository_path=repository_path,
+                owner_id=owner_id,
             )
             if self.database is not None:
                 with self.database.transaction() as session:
@@ -124,6 +166,171 @@ class TaskService:
                 return task.model_copy(deep=True)
             self._tasks[task.task_id] = task
             return task.model_copy(deep=True)
+
+    def create_queued_task(
+        self,
+        title: str,
+        description: str,
+        repository_path: str,
+        owner_id: str,
+        priority: int,
+        depends_on: list[str],
+    ) -> EngineeringTask:
+        if self.database is None:
+            raise RuntimeError("Persistent task scheduling requires database storage.")
+        task = EngineeringTask(
+            task_id=f"task-{uuid.uuid4().hex}",
+            title=title,
+            description=description,
+            repository_path=repository_path,
+            owner_id=owner_id,
+        )
+        with self.database.transaction() as session:
+            repository = TaskRepository(session)
+            repository.create_task(task)
+            return repository.enqueue_task(task.task_id, priority, depends_on)
+
+    def claim_execution(
+        self,
+        task_id: str,
+        worker_id: str,
+        lease_seconds: int = 30,
+        max_concurrency: int = 128,
+        max_per_repository: int = 32,
+    ) -> ExecutionAttempt | None:
+        if self.database is None:
+            raise RuntimeError("Execution leases require persistent database storage.")
+        if lease_seconds < 1:
+            raise ValueError("Execution lease duration must be positive.")
+        try:
+            with self.database.transaction() as session:
+                record = TaskRepository(session).claim_execution(
+                    task_id,
+                    worker_id,
+                    lease_seconds,
+                    max_concurrency,
+                    max_per_repository,
+                    self.max_crash_retries,
+                )
+                return ExecutionAttempt.from_record(record) if record is not None else None
+        except (IntegrityError, OperationalError):
+            return None
+
+    def enqueue_task(
+        self,
+        task_id: str,
+        priority: int = 0,
+        depends_on: list[str] | None = None,
+        available_at: datetime | None = None,
+    ) -> EngineeringTask:
+        if self.database is None:
+            raise RuntimeError("Persistent task scheduling requires database storage.")
+        with self.database.transaction() as session:
+            return TaskRepository(session).enqueue_task(
+                task_id, priority, depends_on or [], available_at
+            )
+
+    def claim_next_execution(
+        self,
+        owner_id: str,
+        worker_id: str,
+        lease_seconds: int,
+        max_concurrency: int,
+        max_per_repository: int,
+        worker_capacity: int = 1,
+    ) -> QueueClaim | None:
+        if self.database is None:
+            raise RuntimeError("Persistent task scheduling requires database storage.")
+        try:
+            with self.database.transaction() as session:
+                claimed = TaskRepository(session).claim_next_execution(
+                    owner_id,
+                    worker_id,
+                    lease_seconds,
+                    max_concurrency,
+                    max_per_repository,
+                    worker_capacity,
+                    self.max_crash_retries,
+                )
+                if claimed is None:
+                    return None
+                task, record = claimed
+                return QueueClaim(task, ExecutionAttempt.from_record(record))
+        except (IntegrityError, OperationalError):
+            return None
+
+    def list_queue(
+        self,
+        owner_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        queue_state: str | None = None,
+    ) -> list[EngineeringTask]:
+        if self.database is None:
+            return []
+        with self.database.transaction() as session:
+            return TaskRepository(session).list_queue(owner_id, limit, offset, queue_state)
+
+    def request_cancellation(self, task_id: str, owner_id: str) -> EngineeringTask:
+        if self.database is None:
+            raise RuntimeError("Task cancellation requires persistent database storage.")
+        with self.database.transaction() as session:
+            return TaskRepository(session).request_cancellation(task_id, owner_id)
+
+    def list_workers(self, owner_id: str) -> list[dict[str, Any]]:
+        if self.database is None:
+            return []
+        with self.database.transaction() as session:
+            return TaskRepository(session).list_workers(owner_id)
+
+    def renew_execution(
+        self, task_id: str, execution_id: str, worker_id: str, lease_seconds: int = 30
+    ) -> bool:
+        if self.database is None:
+            raise RuntimeError("Execution leases require persistent database storage.")
+        with self.database.transaction() as session:
+            return TaskRepository(session).renew_execution(
+                task_id, execution_id, worker_id, lease_seconds
+            )
+
+    def owns_execution(self, task_id: str, execution_id: str, worker_id: str) -> bool:
+        if self.database is None:
+            return False
+        with self.database.transaction() as session:
+            return TaskRepository(session).owns_execution(task_id, execution_id, worker_id)
+
+    def finish_execution(
+        self,
+        task_id: str,
+        execution_id: str,
+        worker_id: str,
+        status: str,
+        failure_reason: str | None = None,
+    ) -> bool:
+        if self.database is None:
+            raise RuntimeError("Execution leases require persistent database storage.")
+        with self.database.transaction() as session:
+            return TaskRepository(session).finish_execution(
+                task_id, execution_id, worker_id, status, failure_reason
+            )
+
+    def recover_expired_executions(self) -> int:
+        if self.database is None:
+            return 0
+        with self.database.transaction() as session:
+            return TaskRepository(session).recover_expired_executions(self.max_crash_retries)
+
+    def list_execution_attempts(
+        self, task_id: str, limit: int = 100, offset: int = 0
+    ) -> list[ExecutionAttempt]:
+        if self.database is None:
+            self._require_task(task_id)
+            return []
+        with self.database.transaction() as session:
+            repository = TaskRepository(session)
+            self._require_task_db(repository, task_id)
+            records = repository.list_execution_attempts(task_id, limit, offset)
+            return [ExecutionAttempt.from_record(record) for record in records]
 
     def get_task(self, task_id: str) -> EngineeringTask:
         if self.database is not None:
@@ -144,19 +351,55 @@ class TaskService:
                 current = TaskRepository(session).get_task(task_id)
                 if current is None:
                     raise KeyError(f"Task '{task_id}' was not found.")
-                updated = current.model_copy(update=updates, deep=True)
-                if updated.status != current.status and updated.status not in _TRANSITIONS[current.status]:
-                    raise ValueError(f"Invalid task transition: {current.status} -> {updated.status}.")
-                return TaskRepository(session).update_task(task_id, **updates)
+                normalized_updates = self._merge_metadata(current, updates)
+                updated = current.model_copy(update=normalized_updates, deep=True)
+                if (
+                    updated.status != current.status
+                    and updated.status not in _TRANSITIONS[current.status]
+                ):
+                    raise ValueError(
+                        f"Invalid task transition: {current.status} -> {updated.status}."
+                    )
+                return TaskRepository(session).update_task(task_id, **normalized_updates)
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(f"Task '{task_id}' was not found.")
-            updated = task.model_copy(update=updates, deep=True)
+            normalized_updates = self._merge_metadata(task, updates)
+            updated = task.model_copy(update=normalized_updates, deep=True)
             if updated.status != task.status and updated.status not in _TRANSITIONS[task.status]:
                 raise ValueError(f"Invalid task transition: {task.status} -> {updated.status}.")
             self._tasks[task_id] = updated
             return updated.model_copy(deep=True)
+
+    def update_task_for_execution(
+        self, task_id: str, execution_id: str, worker_id: str, **updates: object
+    ) -> EngineeringTask:
+        if self.database is None:
+            return self.update_task(task_id, **updates)
+        with self.database.transaction() as session:
+            repository = TaskRepository(session)
+            current = repository.get_task(task_id)
+            if current is None:
+                raise KeyError(f"Task '{task_id}' was not found.")
+            normalized = self._merge_metadata(current, updates)
+            updated = current.model_copy(update=normalized, deep=True)
+            if (
+                updated.status != current.status
+                and updated.status not in _TRANSITIONS[current.status]
+            ):
+                raise ValueError(f"Invalid task transition: {current.status} -> {updated.status}.")
+            return repository.update_task_for_execution(
+                task_id, execution_id, worker_id, normalized
+            )
+
+    @staticmethod
+    def _merge_metadata(task: EngineeringTask, updates: dict[str, object]) -> dict[str, object]:
+        normalized = dict(updates)
+        metadata = normalized.get("metadata")
+        if isinstance(metadata, dict):
+            normalized["metadata"] = {**task.metadata, **metadata}
+        return normalized
 
     def store_worktree(self, task_id: str, record: WorktreeRecord) -> None:
         if self.database is not None:
@@ -250,9 +493,7 @@ class TaskService:
                 raise KeyError(f"Verification report for task '{task_id}' was not found.")
             return report.model_copy(deep=True)
 
-    def store_vgro_decision(
-        self, task_id: str, decision: VGRODecisionResult
-    ) -> VGRODecisionResult:
+    def store_vgro_decision(self, task_id: str, decision: VGRODecisionResult) -> VGRODecisionResult:
         if self.database is not None:
             with self.database.transaction() as session:
                 stored = TaskRepository(session).store_vgro_decision(task_id, decision)
@@ -283,16 +524,18 @@ class TaskService:
                 raise KeyError(f"VGRO decision for task '{task_id}' was not found.")
             return decision.model_copy(deep=True)
 
-    def all_tasks(self) -> Iterable[EngineeringTask]:
+    def all_tasks(self, owner_id: str | None = None) -> Iterable[EngineeringTask]:
         if self.database is not None:
             with self.database.transaction() as session:
-                return TaskRepository(session).list_tasks()
+                return TaskRepository(session).list_tasks(owner_id=owner_id)
         with self._lock:
-            return [task.model_copy(deep=True) for task in self._tasks.values()]
+            return [
+                task.model_copy(deep=True)
+                for task in self._tasks.values()
+                if owner_id is None or task.owner_id == owner_id
+            ]
 
-    def list_patches(
-        self, task_id: str, limit: int = 100, offset: int = 0
-    ) -> list[PatchArtifact]:
+    def list_patches(self, task_id: str, limit: int = 100, offset: int = 0) -> list[PatchArtifact]:
         if self.database is not None:
             with self.database.transaction() as session:
                 self._require_task_db(TaskRepository(session), task_id)
@@ -310,9 +553,7 @@ class TaskService:
         if self.database is not None:
             with self.database.transaction() as session:
                 self._require_task_db(TaskRepository(session), task_id)
-                return TaskRepository(session).list_verification_reports(
-                    task_id, limit, offset
-                )
+                return TaskRepository(session).list_verification_reports(task_id, limit, offset)
         with self._lock:
             self._require_task(task_id)
             return [
@@ -389,8 +630,16 @@ class TaskService:
             self._require_task(task_id)
             attempts = self.list_recovery_attempts(task_id)
             return (
-                max(0, policy.max_retry_attempts - sum(a.attempt_type.value == "RETRY" for a in attempts)),
-                max(0, policy.max_repair_attempts - sum(a.attempt_type.value == "REPAIR" for a in attempts)),
+                max(
+                    0,
+                    policy.max_retry_attempts
+                    - sum(a.attempt_type.value == "RETRY" for a in attempts),
+                ),
+                max(
+                    0,
+                    policy.max_repair_attempts
+                    - sum(a.attempt_type.value == "REPAIR" for a in attempts),
+                ),
             )
         with self.database.transaction() as session:
             repo = TaskRepository(session)
@@ -462,9 +711,7 @@ class TaskService:
             self._require_task_db(repo, task_id)
             return repo.set_recovery_provider_identity(task_id, attempt_id, provider_id)
 
-    def abort_interrupted_recovery_attempts(
-        self, older_than_seconds: int | None = None
-    ) -> int:
+    def abort_interrupted_recovery_attempts(self, older_than_seconds: int | None = None) -> int:
         if self.database is None:
             return 0
         started_before = (
@@ -473,13 +720,9 @@ class TaskService:
             else None
         )
         with self.database.transaction() as session:
-            return TaskRepository(session).abort_interrupted_recovery_attempts(
-                started_before
-            )
+            return TaskRepository(session).abort_interrupted_recovery_attempts(started_before)
 
-    def link_recovery_decision(
-        self, task_id: str, attempt_id: str, decision_id: str
-    ) -> None:
+    def link_recovery_decision(self, task_id: str, attempt_id: str, decision_id: str) -> None:
         if self.database is None:
             raise RuntimeError("Recovery execution requires persistent database storage.")
         with self.database.transaction() as session:
@@ -493,9 +736,7 @@ class TaskService:
         if self.database is not None:
             with self.database.transaction() as session:
                 self._require_task_db(TaskRepository(session), task_id)
-                return TaskRepository(session).list_recovery_attempts(
-                    task_id, limit, offset
-                )
+                return TaskRepository(session).list_recovery_attempts(task_id, limit, offset)
         return []
 
     def create_experiment(

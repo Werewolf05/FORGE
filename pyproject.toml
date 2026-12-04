@@ -25,6 +25,9 @@ observability = [
     "opentelemetry-sdk>=1.27.0",
     "opentelemetry-exporter-otlp-proto-http>=1.27.0",
 ]
+postgres = [
+    "psycopg[binary]>=3.2.0",
+]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",
@@ -47,3 +50,7 @@ python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 strict = false
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+exclude = ["tests*"]

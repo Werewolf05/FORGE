@@ -57,32 +57,9 @@ class MockAIProvider(AIProvider):
         }
 
     def generate_patch_proposal(self, issue: IssueCreate, task: EngineeringTask) -> dict[str, Any]:
-        title = issue.title.lower()
-        if "reject" in title or "fail" in title or "invalid" in title and "patch" in title:
-            return {
-                "status": "rejected",
-                "reason": "The mock provider intentionally rejects this request for validation testing.",
-                "changes": [],
-            }
-
-        file_name = "asep_generated.py"
-        content = (
-            "def sanitize_value(value):\n"
-            "    if value is None:\n"
-            "        return 'missing'\n"
-            "    return str(value).strip()\n"
-            "\n"
-            "def compute_total(items):\n"
-            "    return sum(int(item) for item in items if item is not None)\n"
-        )
+        del issue, task
         return {
-            "status": "accepted",
-            "summary": f"Add a safe value sanitization helper for '{issue.title}'.",
-            "changes": [
-                {
-                    "path": file_name,
-                    "action": "create",
-                    "content": content,
-                }
-            ],
+            "status": "rejected",
+            "reason": "The legacy mock provider does not generate task patches. Configure an explicit task-generation provider.",
+            "changes": [],
         }

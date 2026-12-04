@@ -52,6 +52,7 @@ class PatchGenerationService:
         task: EngineeringTask,
         proposal: dict[str, Any],
         persist: Callable[[PatchArtifact], PatchArtifact] | None = None,
+        before_apply: Callable[[], None] | None = None,
     ) -> PatchArtifact:
         """Validate and apply a candidate proposal only within its managed worktree."""
         if task.worktree_path is None:
@@ -90,6 +91,8 @@ class PatchGenerationService:
 
         try:
             for change in validated:
+                if before_apply is not None:
+                    before_apply()
                 self._apply_change(worktree_root, change, created_directories)
             diff_bytes = complete_git_diff(worktree_root)
             if len(diff_bytes) > self.max_patch_size_bytes:
@@ -110,6 +113,8 @@ class PatchGenerationService:
                     if path is not None
                 }
             )
+            if not changed_files:
+                raise ValueError("Patch proposal produced no repository changes.")
             file_hashes: dict[str, str] = {}
             for path in changed_files:
                 content = self._safe_read(worktree_root, path)

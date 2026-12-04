@@ -14,3 +14,7 @@ htmlcov/
 *.db
 *.db-shm
 *.db-wal
+/secrets/
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo

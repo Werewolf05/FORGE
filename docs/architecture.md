@@ -11,7 +11,7 @@ It does not run benchmarks or deploy.
 
 - **API:** Pydantic request/response models and thin FastAPI routes. An `AppServices` container is created at application startup and supplied through request dependencies.
 - **Task/evidence store:** SQLAlchemy repositories keyed by UUID-based task IDs. Task and current worktree state are stored with append-only patch, verification-report/check, and decision histories. Each service operation owns and closes a transaction-scoped session.
-- **Database/migrations:** SQLite is configured through `ASEP_DATABASE_URL` (default `sqlite:///./asep.db`). Foreign keys are enabled on every SQLite connection. Ordered scripts in `migrations/` are tracked in `schema_migrations`; the runner recognizes the previous unversioned schema as v1 and upgrades it without discarding evidence. The SQLite database file is chmod `0600`.
+- **Database/migrations:** SQLite is configured through `ASEP_DATABASE_URL` (default `sqlite:///./asep.db`). PostgreSQL is supported with `psycopg`; fresh PostgreSQL databases initialize from the SQLAlchemy schema. Foreign keys are enabled on every SQLite connection. Ordered scripts in `migrations/` are tracked in `schema_migrations`; the runner recognizes the previous unversioned SQLite schema as v1 and upgrades it without discarding evidence.
 - **Worktree manager:** Rejects dirty source repositories, records the main repository and base SHA, and creates a detached per-task worktree under a private managed root. It registers worktrees without checkout and materializes Git objects without hooks or filters. Cleanup only removes a registered, clean worktree identified by its stored record; it never uses force removal.
 - **Patch engine:** Obtains a structured proposal from the mock provider; validates the entire proposal; uses directory file descriptors and no-follow opens for patch writes; and records the complete Git diff, changed paths, file hashes, and patch hash.
 - **Verification engine:** Collects Git integrity and path evidence, then invokes pytest, Ruff, and mypy only through the configured Docker sandbox service. Git metadata commands run on the host; repository test/lint/type-check code does not.
@@ -25,6 +25,18 @@ It does not run benchmarks or deploy.
   refusal, unavailable, or malformed states before the patch service sees them. It also exposes
   the optional official Copilot SDK adapter, which uses empty mode and a deny-all permission
   handler; no private Copilot interface is used.
+- **Task-generation provider:** `app/agent/task_generation.py` defines a separate typed provider
+  contract for repository-grounded proposals. The context builder deterministically selects
+  bounded text files from the inspected repository while excluding sensitive paths, symlinks,
+  binary files, and common generated/vendor directories; it redacts common credential patterns.
+  The unavailable provider is the default. Tests inject explicit mock proposals; a generic mock
+  response is never synthesized for arbitrary tasks. The optional Copilot SDK adapter reuses the
+  restricted repair-provider lifecycle and cannot access tools or apply changes.
+- **Task execution service:** `app/services/execution_service.py` coordinates repository
+  inspection, bounded context generation, proposal validation, managed-worktree patching,
+  Docker-only verification, evidence persistence, VGRO evaluation, and authorized recovery. The
+  provider does not own execution or decision authority. Provider outcomes are stored as safe
+  task metadata; prompts, raw model output, and repository snippets are not persisted.
 - **Experiments:** Experiment IDs, task association, status transitions, metadata, fingerprints, and timestamps are persisted separately from decisions. Creating an experiment does not run benchmarks or optimization workloads.
 - **Research evaluation:** `app/research` runs a versioned structured-evidence benchmark and
   exports JSON/CSV reports. It is isolated from production recovery services; unsafe baselines

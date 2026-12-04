@@ -160,6 +160,8 @@ class DockerSandboxService:
                 stdout = result.stdout
                 stderr = result.stderr
                 status = CheckStatus.PASS if exit_code == 0 else CheckStatus.FAIL
+                if status == CheckStatus.FAIL and command and command[0] == "pytest" and exit_code not in {None, 0}:
+                    classification = FailureClassification.RECOVERABLE_CORRECTNESS
         except subprocess.TimeoutExpired as exc:
             stdout = self._decode_output(exc.stdout)
             stderr = self._decode_output(exc.stderr)

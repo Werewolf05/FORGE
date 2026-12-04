@@ -61,6 +61,27 @@ Optimization workloads and deployment remain out of scope.
 - Configure `ASEP_REPAIR_PROVIDER=mock` only for local/test demonstrations. External provider
   credentials and raw repository secrets are not accepted or forwarded.
 
+### Milestone 4.4: repository-grounded task generation
+
+- Initial task generation is a separate proposal-only provider interface. The default is
+  `ASEP_TASK_PROVIDER=unavailable`; no patch is fabricated when a provider is missing.
+- `ASEP_TASK_PROVIDER=copilot_sdk` enables the optional official SDK adapter (install
+  `pip install -e '.[copilot]'`). It shares the repair provider's restricted SDK lifecycle and
+  proposes structured changes only; ASEP validates and applies them in its managed worktree.
+- Context is selected deterministically from the inspected repository, excludes sensitive,
+  generated, vendor, and symlinked content, redacts common credential patterns, and is bounded by
+  `ASEP_TASK_CONTEXT_FILE_BYTES` and `ASEP_TASK_CONTEXT_TOTAL_BYTES`. `ASEP_TASK_TIMEOUT_SECONDS`
+  bounds each provider request. Provider responses, prompts, and raw repository snippets are not
+  persisted.
+- `MockTaskGenerationProvider` is for deterministic tests with an explicitly supplied fixture;
+  enabling the provider name alone does not provide generic or title-based patches. Use
+  `GET /api/v1/task-generation/provider` to inspect configured availability.
+- A live Copilot smoke test exists but is opt-in. It was not run as part of normal validation:
+
+  ```bash
+  ASEP_ALLOW_LIVE_COPILOT_SMOKE_TEST=true python -m app.agent.copilot_smoke_test
+  ```
+
 ### Milestone 3.4: official Copilot SDK provider
 
 - `ASEP_REPAIR_PROVIDER=copilot_sdk` enables the optional `github-copilot-sdk` adapter.
@@ -148,13 +169,46 @@ cp .env.example .env
 uvicorn app.main:app --reload
 ```
 
+### Running the web dashboard
+
+Start the FastAPI backend and React dashboard in separate terminals:
+
+```bash
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. Set `VITE_ASEP_API_URL` to a different backend URL when needed; the dashboard sends task submissions only through the existing backend execution API.
+
 The service uses the deterministic mock provider; engineering tasks and evidence persist
 in SQLite by default at `./asep.db`.
 Set `ASEP_ALLOWED_REPO_ROOTS` to comma-separated repository roots before startup if
 the default roots do not include your repositories.
 
 Set `ASEP_DATABASE_URL`, for example `sqlite:////var/lib/asep/asep.db`, to choose another
-database file. The SQLite database file is restricted to owner read/write permissions.
+database file. PostgreSQL is also supported with the optional driver:
+
+```bash
+pip install -e '.[postgres]'
+export ASEP_DATABASE_URL=postgresql+psycopg://asep:change-me@localhost:5432/asep
+```
+
+SQLite remains the default. PostgreSQL initialization uses the current SQLAlchemy schema and
+records schema version 8; existing SQLite migration history is preserved. Database-backed
+execution leases record claims, heartbeats, expiry, terminal outcomes, and abandoned attempts.
+The persistent pull queue schedules tasks by priority, gates dependencies, applies global and
+per-repository concurrency limits, tracks worker heartbeats, and fences cancelled work. Workers
+poll `POST /api/v1/queue/run-next` with a stable worker ID; the request claims and executes one
+eligible task synchronously. Configure `ASEP_QUEUE_MAX_CONCURRENCY` and
+`ASEP_QUEUE_MAX_PER_REPOSITORY`. Expired tasks that have not started side effects are retried
+with bounded exponential cooldowns using `ASEP_QUEUE_MAX_CRASH_RETRIES`; failures after work
+starts are not blindly retried and remain subject to VGRO. Queue API access is scoped to the
+authenticated task owner.
+In production, all API routes require a bearer token. Configure `ASEP_AUTH_TOKENS` as a JSON
+mapping of unique user IDs to unique tokens of at least 32 characters. Production startup fails
+closed when the token map is missing. Tasks and task evidence are scoped to their creating user.
 `ASEP_MAX_RECOVERY_ATTEMPTS` caps attempts per task (default `2`) and
 `ASEP_RECOVERY_TIMEOUT_SECONDS` bounds each recovery chain (default `300`, maximum `1800`).
 Schema migrations run at application initialization; to run them explicitly:
@@ -163,11 +217,17 @@ Schema migrations run at application initialization; to run them explicitly:
 python -m app.db.migrate
 ```
 
-The migration runner currently supports SQLite URLs. It preserves prior schema data
-while upgrading evidence histories and adding recovery execution audit fields.
+The migration runner currently supports SQLite URLs. It preserves prior schema data while
+upgrading evidence histories, recovery execution audit fields, execution leases, and task ownership.
 `ASEP_REPAIR_PROVIDER` defaults to `unavailable`; supported values are `mock` and
 `copilot_sdk`. `ASEP_REPAIR_MODEL` defaults to `auto`. Context limits are controlled by
 `ASEP_REPAIR_CONTEXT_FILE_BYTES` and `ASEP_REPAIR_CONTEXT_TOTAL_BYTES`.
+Task generation is independently configured with `ASEP_TASK_PROVIDER` (default
+`unavailable`; optional `copilot_sdk`), `ASEP_TASK_MODEL`, `ASEP_TASK_TIMEOUT_SECONDS`,
+`ASEP_TASK_CONTEXT_FILE_BYTES`, and `ASEP_TASK_CONTEXT_TOTAL_BYTES`. The API endpoint
+`GET /api/v1/task-generation/provider` and the New Task/Settings dashboard views show current
+provider availability; an unavailable provider prevents task execution rather than producing a
+placeholder patch.
 Optimization authorization is disabled by default. Set `ASEP_OPTIMIZATION_ENABLED=true` only
 when the VGRO policy should permit benchmark-gated optimization.
 OpenTelemetry is optional and disabled by default. Install `asep[observability]`, then enable
@@ -193,8 +253,9 @@ identity, Docker verification checks, the persisted VGRO decision, recovery atte
 final outcome. The original repository must be clean and is never modified; all changes are
 applied in an ASEP-managed worktree. If the configured generation provider is unavailable, the
 request fails closed. Docker verification remains mandatory and never falls back to host
-execution. The default generation provider is deterministic mock behavior; live Copilot repair
-is optional and is never invoked by ordinary tests.
+execution. The default generation provider is unavailable; deterministic generation fixtures are
+injected by tests only. Live Copilot task generation is optional and is never invoked by ordinary
+tests.
 
 ## Docker verification image
 
@@ -209,6 +270,46 @@ The image uses a digest-pinned Python release, pinned Python requirements, and a
 pinned Debian package snapshot for Git. The task-worktree bind mount is privately
 SELinux-relabelled (`:Z`) for Fedora. If Docker or this exact image is unavailable, the
 report is `BLOCKED`; ASEP does not pull another image or fall back to host execution.
+
+## Local Docker deployment
+
+The Compose stack builds the backend and dashboard, starts PostgreSQL with persistent storage,
+runs schema initialization before the API, and waits for database/application health checks.
+Only the dashboard is published, bound to loopback on port 8080. Repository mounts must be
+prepared explicitly. The database and application evidence are in named volumes.
+
+Create private secret files (the directory is ignored by Git). Compose mounts them read-only
+and uses Docker's private SELinux relabel (`:Z`) for hosts with SELinux enforcing. The dashboard
+token is printed once so it can be entered in Settings:
+
+```bash
+install -d -m 700 secrets
+openssl rand -hex 32 > secrets/postgres_password
+TOKEN="$(openssl rand -hex 32)"
+printf '{"operator":"%s"}\n' "$TOKEN" > secrets/api_tokens.json
+printf 'postgresql+psycopg://asep:%s@db:5432/asep\n' \
+  "$(cat secrets/postgres_password)" > secrets/database_url
+chmod 644 secrets/*
+printf 'Dashboard bearer token: %s\n' "$TOKEN"
+unset TOKEN
+```
+
+Generate random values with `openssl rand -hex 32`, then start and check the application:
+
+```bash
+mkdir -p repositories
+docker compose config
+docker compose up --build -d
+curl --fail http://127.0.0.1:8080/readyz
+```
+
+Open `http://127.0.0.1:8080` and enter the bearer token in Settings. `docker compose down`
+preserves both named volumes. Do not use `docker compose down -v` on data you want to keep.
+The Compose deployment intentionally does not mount the host Docker socket or grant the API
+container Docker-daemon privileges. Consequently, Docker verification is blocked in this stack
+until an independently isolated verifier is configured; verification never falls back to host
+execution. This stack is not production-ready until that verifier and repository authorization
+are configured and validated.
 
 ## Validation
 
@@ -231,6 +332,7 @@ These are real Docker calls, not mocks. They skip if the daemon or image is miss
 ## API endpoints
 
 - `GET /health`
+- `GET /readyz`
 - `POST /api/v1/issues`
 - `POST /api/v1/repositories/inspect`
 - `POST /api/v1/agent/plan`
@@ -242,6 +344,12 @@ These are real Docker calls, not mocks. They skip if the daemon or image is miss
 - `GET /api/v1/tasks/{task_id}/decision`
 - `GET /api/v1/tasks/{task_id}`
 - `GET /api/v1/tasks/{task_id}/evidence`
+- `GET /api/v1/tasks/{task_id}/executions`
+- `POST /api/v1/tasks/queue`
+- `GET /api/v1/queue`
+- `POST /api/v1/queue/run-next`
+- `GET /api/v1/workers`
+- `POST /api/v1/tasks/{task_id}/cancel`
 - `GET /api/v1/tasks/{task_id}/patches`
 - `GET /api/v1/tasks/{task_id}/verification-history`
 - `GET /api/v1/tasks/{task_id}/decisions`

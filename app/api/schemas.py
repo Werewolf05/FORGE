@@ -94,6 +94,16 @@ class EngineeringTaskRequest(BaseModel):
         )
 
 
+class QueuedTaskRequest(EngineeringTaskRequest):
+    priority: int = Field(default=0, ge=-1000, le=1000)
+    depends_on: list[TaskId] = Field(default_factory=list, max_length=100)
+
+
+class QueueRunRequest(BaseModel):
+    worker_id: str = Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")
+    capacity: int = Field(default=1, ge=1, le=16)
+
+
 class PatchGenerationResponse(BaseModel):
     task_id: TaskId
     status: LifecycleStatus
@@ -111,6 +121,14 @@ class TaskExecutionResponse(BaseModel):
     latest_vgro_decision: VGRODecisionResult | None = None
     recovery: RecoveryExecutionResponse | None = None
     final_outcome: str
+
+
+class TaskGenerationProviderStatus(BaseModel):
+    provider_id: str
+    provider_version: str
+    model_id: str | None = None
+    available: bool
+    message: str
 
 
 class VerificationRequest(BaseModel):
@@ -139,6 +157,32 @@ class PublicTask(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class QueueTaskResponse(BaseModel):
+    task_id: TaskId
+    title: str
+    status: LifecycleStatus
+    queue_state: str
+    priority: int
+    cancellation_requested: bool
+    created_at: datetime
+
+
+class WorkerStatusResponse(BaseModel):
+    worker_id: str
+    capacity: int
+    active: bool
+    last_heartbeat_at: datetime
+
+
+class QueueRunResponse(BaseModel):
+    claimed: bool
+    worker_id: str
+    task_id: TaskId | None = None
+    status: LifecycleStatus | None = None
+    queue_state: str | None = None
+    final_outcome: str | None = None
+
+
 class PublicWorktree(BaseModel):
     task_id: TaskId
     repository_name: str
@@ -165,6 +209,17 @@ class TaskEvidenceResponse(BaseModel):
     patch: PatchArtifact | None = None
     verification: PublicVerificationReport | None = None
     latest_vgro_decision: VGRODecisionResult | None = None
+
+
+class ExecutionHistoryItem(BaseModel):
+    execution_id: str
+    task_id: TaskId
+    attempt_number: int
+    status: str
+    started_at: datetime
+    heartbeat_at: datetime
+    lease_expires_at: datetime
+    finished_at: datetime | None
 
 
 class VerificationCheckHistory(BaseModel):
@@ -257,7 +312,9 @@ class ExperimentCreateRequest(BaseModel):
             if isinstance(item, dict):
                 for key, nested in item.items():
                     if any(term in str(key).casefold() for term in forbidden):
-                        raise ValueError("Experiment metadata must not contain credentials or secrets.")
+                        raise ValueError(
+                            "Experiment metadata must not contain credentials or secrets."
+                        )
                     inspect_value(nested)
             elif isinstance(item, list):
                 for nested in item:

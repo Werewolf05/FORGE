@@ -12,6 +12,7 @@ from app.agent.repair import (
     RepairProposal,
 )
 from app.agent.repair import RepairProvider as RepairProviderProtocol
+from app.agent.task_generation import MockTaskGenerationProvider, TaskGenerationProvider
 from app.db.database import DatabaseManager
 from app.models.issue import IssueCreate
 from app.models.task import (
@@ -39,26 +40,20 @@ class FixtureProvider(AIProvider):
     def generate_plan(self, issue: IssueCreate, repository: object) -> dict[str, object]:
         return {"summary": f"Inspect {issue.title}", "files": ["main.py"]}
 
-    def generate_patch_proposal(
-        self, issue: IssueCreate, task: object
-    ) -> dict[str, object]:
+    def generate_patch_proposal(self, issue: IssueCreate, task: object) -> dict[str, object]:
         if self.reject:
             return {"status": "rejected", "reason": "invalid candidate", "changes": []}
         return {
             "status": "accepted",
             "summary": "Fix the fixture value.",
-            "changes": [
-                {"path": "main.py", "action": "modify", "content": "value = 2\n"}
-            ],
+            "changes": [{"path": "main.py", "action": "modify", "content": "value = 2\n"}],
         }
 
 
 class FixtureRepairProvider:
     provider_id = "mock-execution-repair-v1"
 
-    def propose_repair(
-        self, context: RepairContext, timeout_seconds: float
-    ) -> RepairProposal:
+    def propose_repair(self, context: RepairContext, timeout_seconds: float) -> RepairProposal:
         return RepairProposal(
             status="proposed",
             provider_id=self.provider_id,
@@ -87,9 +82,7 @@ class FixtureVerification(VerificationService):
                 check_name=check_id,
                 command=[check_id],
                 status=(
-                    CheckStatus.FAIL
-                    if failed and check_id == "docker-pytest"
-                    else CheckStatus.PASS
+                    CheckStatus.FAIL if failed and check_id == "docker-pytest" else CheckStatus.PASS
                 ),
                 failure_classification=(
                     FailureClassification.RECOVERABLE_CORRECTNESS
@@ -111,10 +104,10 @@ class FixtureVerification(VerificationService):
         )
 
 
-def _repository(tmp_path: Path) -> Path:
+def _repository(tmp_path: Path, *, initial_value: int = 1) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "main.py").write_text("value = 1\n", encoding="utf-8")
+    (repo / "main.py").write_text(f"value = {initial_value}\n", encoding="utf-8")
     subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "ASEP"], check=True)
     subprocess.run(
@@ -130,7 +123,7 @@ def _repository(tmp_path: Path) -> Path:
 
 def _service(
     tmp_path: Path,
-    provider: AIProvider | None,
+    provider: AIProvider | TaskGenerationProvider | None,
     verification: VerificationService,
     repair_provider: RepairProviderProtocol | None = None,
     database: DatabaseManager | None = None,
@@ -138,7 +131,8 @@ def _service(
     task_service = TaskService(database)
     worktrees = WorktreeManager(str(tmp_path / "worktrees"))
     inspector = RepositoryInspector(allowed_roots=[str(tmp_path)])
-    patch_service = PatchGenerationService(provider=provider, worktree_manager=worktrees)
+    patch_provider = provider if isinstance(provider, AIProvider) else FixtureProvider()
+    patch_service = PatchGenerationService(provider=patch_provider, worktree_manager=worktrees)
     policy = VGROPolicy()
     recovery = RecoveryOrchestrator(
         task_service,
@@ -171,11 +165,22 @@ def _issue(repo: Path) -> IssueCreate:
     )
 
 
+def _task_provider() -> MockTaskGenerationProvider:
+    return MockTaskGenerationProvider(
+        {
+            "summary": "Correct the fixture value.",
+            "explanation": "Set the fixture to the required value.",
+            "changes": [{"path": "main.py", "action": "modify", "content": "value = 2\n"}],
+            "test_suggestions": ["Assert the updated value."],
+        }
+    )
+
+
 def test_successful_execution_is_isolated_and_persisted(tmp_path: Path) -> None:
     repo = _repository(tmp_path)
     database = DatabaseManager(f"sqlite:///{tmp_path / 'evidence.db'}")
     database.init_db()
-    service = _service(tmp_path, FixtureProvider(), FixtureVerification(), database=database)
+    service = _service(tmp_path, _task_provider(), FixtureVerification(), database=database)
 
     result = service.execute(_issue(repo))
 
@@ -193,8 +198,15 @@ def test_successful_execution_is_isolated_and_persisted(tmp_path: Path) -> None:
     reopened.init_db()
     persisted = TaskService(reopened)
     assert persisted.get_task(result.task.task_id).status.value == "VERIFIED"
+    generation = persisted.get_task(result.task.task_id).metadata["task_generation"]
+    assert generation["provider_id"] == "mock-task-v1"
+    assert generation["status"] == "proposed"
+    assert generation["context_file_count"] == 1
     assert persisted.get_patch(result.task.task_id).patch_id == result.patch.patch_id
     assert persisted.get_verification_report(result.task.task_id).status == ReportStatus.VERIFIED
+    executions = persisted.list_execution_attempts(result.task.task_id)
+    assert len(executions) == 1
+    assert executions[0].status == "COMPLETED"
     reopened.close()
 
 
@@ -211,21 +223,27 @@ def test_invalid_proposal_fails_closed(tmp_path: Path) -> None:
 
 def test_provider_unavailable_fails_closed(tmp_path: Path) -> None:
     repo = _repository(tmp_path)
-    service = _service(tmp_path, None, FixtureVerification())
+    database = DatabaseManager(f"sqlite:///{tmp_path / 'unavailable.db'}")
+    database.init_db()
+    service = _service(tmp_path, None, FixtureVerification(), database=database)
 
-    with pytest.raises(TaskExecutionError):
+    with pytest.raises(TaskExecutionError) as error:
         service.execute(_issue(repo))
 
     assert list((tmp_path / "worktrees").glob("task-*")) == []
+    task = TaskService(database).get_task(error.value.task_id)
+    assert task.status.value == "FAILED"
+    assert task.metadata["task_generation"]["error_category"] == "provider_unavailable"
+    database.close()
 
 
 def test_verification_failure_uses_authorized_bounded_recovery(tmp_path: Path) -> None:
-    repo = _repository(tmp_path)
+    repo = _repository(tmp_path, initial_value=0)
     verification = FixtureVerification(fail_first=True)
     database = DatabaseManager(f"sqlite:///{tmp_path / 'recovery.db'}")
     database.init_db()
     service = _service(
-        tmp_path, FixtureProvider(), verification, FixtureRepairProvider(), database=database
+        tmp_path, _task_provider(), verification, FixtureRepairProvider(), database=database
     )
 
     result = service.execute(_issue(repo))

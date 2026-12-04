@@ -1,0 +1,99 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: asep
+      POSTGRES_USER: asep
+      POSTGRES_PASSWORD_FILE: /run/asep-secrets/postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./secrets/postgres_password:/run/asep-secrets/postgres_password:ro,Z
+    networks:
+      - database
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U asep -d asep"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 1G
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      ASEP_DATABASE_URL_FILE: /run/asep-secrets/database_url
+      ASEP_ENV: production
+      ASEP_AUTH_TOKENS_FILE: /run/asep-secrets/api_tokens.json
+      ASEP_DEBUG: "false"
+      ASEP_ALLOWED_REPO_ROOTS: /repositories
+      ASEP_WORKTREE_ROOT: /var/lib/asep/worktrees
+      ASEP_APP_NAME: asep
+    volumes:
+      - asep_data:/var/lib/asep
+      - ./repositories:/repositories:ro
+      - ./secrets/database_url:/run/asep-secrets/database_url:ro,Z
+      - ./secrets/api_tokens.json:/run/asep-secrets/api_tokens.json:ro,Z
+    networks:
+      - database
+      - application
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "2.00"
+          memory: 2G
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - application
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 256M
+
+volumes:
+  postgres_data:
+  asep_data:
+
+networks:
+  database:
+    internal: true
+  application:
+    internal: true

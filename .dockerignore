@@ -12,5 +12,10 @@ htmlcov
 *.db
 *.db-shm
 *.db-wal
+secrets/
+repositories/
+worktrees/
+frontend/node_modules/
+frontend/dist/
 dist
 build

@@ -9,12 +9,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.planner import ImplementationPlan
 from app.api.dependencies import get_services
 from app.api.schemas import (
     EngineeringTaskRequest,
+    ExecutionHistoryItem,
     ExperimentCreateRequest,
     ExperimentResponse,
     ExperimentStatusRequest,
@@ -29,6 +31,10 @@ from app.api.schemas import (
     PublicTask,
     PublicVerificationReport,
     PublicWorktree,
+    QueuedTaskRequest,
+    QueueRunRequest,
+    QueueRunResponse,
+    QueueTaskResponse,
     RecoveryAttemptCreate,
     RecoveryAttemptResponse,
     RecoveryExecutionRequest,
@@ -38,10 +44,12 @@ from app.api.schemas import (
     RepositoryInspectionResponse,
     TaskEvidenceResponse,
     TaskExecutionResponse,
+    TaskGenerationProviderStatus,
     TaskId,
     VerificationCheckHistory,
     VerificationHistoryItem,
     VerificationRequest,
+    WorkerStatusResponse,
 )
 from app.models.task import (
     EngineeringTask,
@@ -75,7 +83,7 @@ def _public_task(task: EngineeringTask) -> PublicTask:
         metadata={
             key: value
             for key, value in task.metadata.items()
-            if key in {"worktree_created", "patch_artifact_id"}
+            if key in {"worktree_created", "patch_artifact_id", "task_generation"}
         },
     )
 
@@ -113,6 +121,40 @@ def _required_budgets(evidence: VGROEvidence) -> tuple[int, int]:
 @router.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     return HealthResponse(status="ok", service="ASEP")
+
+
+@router.get("/readyz", response_model=HealthResponse)
+def readiness(
+    services: Annotated[AppServices, Depends(get_services)],
+) -> HealthResponse:
+    try:
+        services.database.health_check()
+    except SQLAlchemyError as exc:
+        logger.exception("Database readiness check failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is unavailable.",
+        ) from exc
+    return HealthResponse(status="ready", service="ASEP")
+
+
+@router.get(
+    "/api/v1/task-generation/provider",
+    response_model=TaskGenerationProviderStatus,
+)
+def task_generation_provider_status(
+    services: Annotated[AppServices, Depends(get_services)],
+) -> TaskGenerationProviderStatus:
+    available, message = services.task_generation_provider.availability()
+    return TaskGenerationProviderStatus(
+        provider_id=services.task_generation_provider.provider_id,
+        provider_version=str(
+            getattr(services.task_generation_provider, "provider_version", "adapter-v1")
+        ),
+        model_id=getattr(services.task_generation_provider, "model_id", None),
+        available=available,
+        message=message,
+    )
 
 
 @router.post("/api/v1/issues", response_model=IssueSubmissionResponse)
@@ -161,9 +203,7 @@ def generate_plan(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Repository path is invalid or outside the configured allowed directories.",
         ) from exc
-    plan = ImplementationPlan.model_validate(
-        services.provider.generate_plan(issue, repository)
-    )
+    plan = ImplementationPlan.model_validate(services.provider.generate_plan(issue, repository))
     return PlanningResponse(issue=issue.model_dump(), repository=repository, plan=plan.model_dump())
 
 
@@ -171,6 +211,7 @@ def generate_plan(
 def generate_patch(
     payload: EngineeringTaskRequest,
     services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
 ) -> PatchGenerationResponse:
     issue = payload.to_issue()
     repository_path = payload.repository_path
@@ -182,7 +223,6 @@ def generate_patch(
             detail="Repository was not found or is inaccessible.",
         ) from exc
 
-
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -190,7 +230,7 @@ def generate_patch(
         ) from exc
 
     task = services.task_service.create_task(
-        issue.title, issue.description, repository_path
+        issue.title, issue.description, repository_path, request.state.user_id
     )
     try:
         worktree = services.worktree_manager.create_worktree(repository_path, task.task_id)
@@ -239,7 +279,10 @@ def generate_patch(
             services.task_service.update_task(
                 task.task_id,
                 status=failed_status,
-                metadata={"failure": str(exc), "worktree_created": current_task.worktree_path is not None},
+                metadata={
+                    "failure": str(exc),
+                    "worktree_created": current_task.worktree_path is not None,
+                },
             )
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -254,13 +297,16 @@ def generate_patch(
 def execute_task(
     payload: EngineeringTaskRequest,
     services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
 ) -> TaskExecutionResponse:
     try:
-        result = services.execution_service.execute(payload.to_issue())
+        result = services.execution_service.execute(
+            payload.to_issue(), owner_id=request.state.user_id
+        )
     except TaskExecutionError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"task_id": exc.task_id, "error": "Task execution failed."},
+            detail={"task_id": exc.task_id, "error": str(exc)},
         ) from exc
     task = result.task
     recovery = result.recovery
@@ -270,9 +316,7 @@ def execute_task(
         task=_public_task(task),
         plan=result.plan,
         patch=result.patch,
-        verification=_public_verification(result.verification)
-        if result.verification
-        else None,
+        verification=_public_verification(result.verification) if result.verification else None,
         latest_vgro_decision=result.decision,
         recovery=(
             RecoveryExecutionResponse(
@@ -299,6 +343,7 @@ def execute_task(
 def run_verification(
     payload: VerificationRequest,
     services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
 ) -> PublicVerificationReport:
     try:
         task = services.task_service.get_task(payload.task_id)
@@ -306,6 +351,8 @@ def run_verification(
         patch = services.task_service.get_patch(payload.task_id)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if task.owner_id != request.state.user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task was not found.")
     if task.status != LifecycleStatus.PATCH_APPLIED:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -327,9 +374,7 @@ def run_verification(
             image_available=False,
         )
     report = services.task_service.store_verification_report(task.task_id, report)
-    services.task_service.update_task(
-        task.task_id, status=LifecycleStatus(report.status.value)
-    )
+    services.task_service.update_task(task.task_id, status=LifecycleStatus(report.status.value))
     return _public_verification(report)
 
 
@@ -388,9 +433,7 @@ def optimize_task(
             report,
             timeout_seconds=payload.timeout_seconds,
         )
-        services.task_service.update_experiment(
-            task_id, experiment.experiment_id, "COMPLETED"
-        )
+        services.task_service.update_experiment(task_id, experiment.experiment_id, "COMPLETED")
         return OptimizationResponse(
             task_id=task_id,
             experiment=asdict(
@@ -409,6 +452,131 @@ def optimize_task(
             services.worktree_manager.cleanup_worktree(baseline)
 
 
+@router.get("/api/v1/tasks", response_model=list[PublicTask])
+def list_tasks(
+    services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> list[PublicTask]:
+    tasks = services.task_service.all_tasks(owner_id=request.state.user_id)
+    return [_public_task(task) for task in list(tasks)[offset : offset + limit]]
+
+
+@router.post("/api/v1/tasks/queue", response_model=QueueTaskResponse, status_code=201)
+def enqueue_task(
+    payload: QueuedTaskRequest,
+    services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
+) -> QueueTaskResponse:
+    try:
+        task = services.task_service.create_queued_task(
+            payload.title,
+            payload.description,
+            payload.repository_path,
+            request.state.user_id,
+            payload.priority,
+            payload.depends_on,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return QueueTaskResponse(
+        task_id=task.task_id,
+        title=task.title,
+        status=task.status,
+        queue_state=task.queue_state,
+        priority=task.queue_priority,
+        cancellation_requested=task.cancellation_requested,
+        created_at=task.created_at,
+    )
+
+
+@router.get("/api/v1/queue", response_model=list[QueueTaskResponse])
+def list_queue(
+    services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    queue_state: str | None = Query(default=None, max_length=32),
+) -> list[QueueTaskResponse]:
+    allowed_states = {
+        "QUEUED",
+        "WAITING_DEPENDENCY",
+        "CLAIMED",
+        "RUNNING",
+        "RECOVERING",
+        "WAITING_APPROVAL",
+        "COMPLETED",
+        "FAILED",
+        "CANCEL_REQUESTED",
+        "CANCELLED",
+    }
+    if queue_state is not None and queue_state not in allowed_states:
+        raise HTTPException(status_code=422, detail="Unknown queue state.")
+    tasks = services.task_service.list_queue(request.state.user_id, limit, offset, queue_state)
+    return [
+        QueueTaskResponse(
+            task_id=task.task_id,
+            title=task.title,
+            status=task.status,
+            queue_state=task.queue_state,
+            priority=task.queue_priority,
+            cancellation_requested=task.cancellation_requested,
+            created_at=task.created_at,
+        )
+        for task in tasks
+    ]
+
+
+@router.post("/api/v1/queue/run-next", response_model=QueueRunResponse)
+def run_next_queued_task(
+    payload: QueueRunRequest,
+    services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
+) -> QueueRunResponse:
+    owner_id = request.state.user_id
+    worker_hash = hashlib.sha256(owner_id.encode()).hexdigest()[:16]
+    worker_id = f"u-{worker_hash}-{payload.worker_id}"
+    settings = request.app.state.settings
+    try:
+        result = services.execution_service.run_next(
+            owner_id,
+            worker_id,
+            settings.queue_max_concurrency,
+            settings.queue_max_per_repository,
+            payload.capacity,
+        )
+    except TaskExecutionError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"task_id": exc.task_id, "error": str(exc)},
+        ) from exc
+    if result is None:
+        return QueueRunResponse(claimed=False, worker_id=worker_id)
+    task = services.task_service.get_task(result.task.task_id)
+    return QueueRunResponse(
+        claimed=True,
+        worker_id=worker_id,
+        task_id=task.task_id,
+        status=task.status,
+        queue_state=task.queue_state,
+        final_outcome=result.final_outcome,
+    )
+
+
+@router.get("/api/v1/workers", response_model=list[WorkerStatusResponse])
+def list_workers(
+    services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
+) -> list[WorkerStatusResponse]:
+    return [
+        WorkerStatusResponse.model_validate(worker)
+        for worker in services.task_service.list_workers(request.state.user_id)
+    ]
+
+
 @router.get("/api/v1/tasks/{task_id}", response_model=PublicTask)
 def get_task(
     task_id: TaskId,
@@ -419,6 +587,27 @@ def get_task(
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return _public_task(task)
+
+
+@router.post("/api/v1/tasks/{task_id}/cancel", response_model=QueueTaskResponse)
+def cancel_task(
+    task_id: TaskId,
+    services: Annotated[AppServices, Depends(get_services)],
+    request: Request,
+) -> QueueTaskResponse:
+    try:
+        task = services.task_service.request_cancellation(task_id, request.state.user_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Task was not found.") from exc
+    return QueueTaskResponse(
+        task_id=task.task_id,
+        title=task.title,
+        status=task.status,
+        queue_state=task.queue_state,
+        priority=task.queue_priority,
+        cancellation_requested=task.cancellation_requested,
+        created_at=task.created_at,
+    )
 
 
 @router.get(
@@ -459,6 +648,35 @@ def get_task_evidence(
     )
 
 
+@router.get(
+    "/api/v1/tasks/{task_id}/executions",
+    response_model=list[ExecutionHistoryItem],
+)
+def get_execution_history(
+    task_id: TaskId,
+    services: Annotated[AppServices, Depends(get_services)],
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> list[ExecutionHistoryItem]:
+    try:
+        attempts = services.task_service.list_execution_attempts(task_id, limit, offset)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return [
+        ExecutionHistoryItem(
+            execution_id=attempt.execution_id,
+            task_id=attempt.task_id,
+            attempt_number=attempt.attempt_number,
+            status=attempt.status,
+            started_at=attempt.started_at,
+            heartbeat_at=attempt.heartbeat_at,
+            lease_expires_at=attempt.lease_expires_at,
+            finished_at=attempt.finished_at,
+        )
+        for attempt in attempts
+    ]
+
+
 @router.post(
     "/api/v1/tasks/{task_id}/evaluate",
     response_model=VGRODecisionResult,
@@ -468,9 +686,7 @@ def evaluate_task(
     services: Annotated[AppServices, Depends(get_services)],
 ) -> VGRODecisionResult:
     try:
-        evidence = services.task_service.get_vgro_evidence(
-            task_id, services.vgro_policy
-        )
+        evidence = services.task_service.get_vgro_evidence(task_id, services.vgro_policy)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -534,9 +750,7 @@ def get_verification_history(
     offset: int = Query(default=0, ge=0),
 ) -> list[VerificationHistoryItem]:
     try:
-        reports = services.task_service.list_verification_reports(
-            task_id, limit, offset
-        )
+        reports = services.task_service.list_verification_reports(task_id, limit, offset)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return [
@@ -601,8 +815,7 @@ def get_recovery_state(
         remaining_retry_budget=remaining_retry,
         remaining_repair_budget=remaining_repair,
         attempts=[
-            RecoveryAttemptResponse.model_validate(attempt.model_dump())
-            for attempt in attempts
+            RecoveryAttemptResponse.model_validate(attempt.model_dump()) for attempt in attempts
         ],
     )
 
@@ -617,9 +830,7 @@ def execute_recovery(
     services: Annotated[AppServices, Depends(get_services)],
 ) -> RecoveryExecutionResponse:
     try:
-        result = services.recovery_orchestrator.execute(
-            task_id, payload.attempt_type
-        )
+        result = services.recovery_orchestrator.execute(task_id, payload.attempt_type)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -648,9 +859,7 @@ def create_recovery_attempt(
             detail="Requested recovery type does not match the supplied decision.",
         )
     try:
-        result = services.recovery_orchestrator.execute(
-            task_id, payload.attempt_type
-        )
+        result = services.recovery_orchestrator.execute(task_id, payload.attempt_type)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -674,22 +883,20 @@ def create_experiment(
     services: Annotated[AppServices, Depends(get_services)],
 ) -> ExperimentResponse:
     try:
-        evidence = services.task_service.get_vgro_evidence(
-            task_id, services.vgro_policy
-        )
+        evidence = services.task_service.get_vgro_evidence(task_id, services.vgro_policy)
         retry_budget, repair_budget = _required_budgets(evidence)
         experiment = services.task_service.create_experiment(
             task_id,
             payload.name,
             payload.metadata,
-            evaluation_fingerprint(
-                evidence, services.vgro_policy, retry_budget, repair_budget
-            ),
+            evaluation_fingerprint(evidence, services.vgro_policy, retry_budget, repair_budget),
         )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     return ExperimentResponse.model_validate(experiment.__dict__)
 
 

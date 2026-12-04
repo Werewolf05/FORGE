@@ -74,10 +74,11 @@ class VerificationService:
                 )
             )
 
+        mypy_targets = ["app"] if (worktree / "app").is_dir() else ["."]
         commands = {
             "pytest": ["pytest", "-q", "-p", "no:cacheprovider"],
             "ruff": ["ruff", "check", "."],
-            "mypy": ["mypy", "--cache-dir", "/tmp/mypy-cache", "app"],
+            "mypy": ["mypy", "--cache-dir", "/tmp/mypy-cache", *mypy_targets],
         }
         prerequisite_message = (
             "Recovery wall-clock limit was reached during Docker preflight."
@@ -123,13 +124,14 @@ class VerificationService:
                     command,
                     timeout_seconds=min(120.0, remaining),
                 )
+                classification = result.failure_classification
                 checks.append(
                     VerificationCheck(
                         check_id=f"docker-{check_name}",
                         check_name=f"{check_name} verification",
                         command=command,
                         status=result.status,
-                        failure_classification=result.failure_classification,
+                        failure_classification=classification,
                         mandatory=True,
                         exit_code=result.exit_code,
                         duration_ms=result.duration_ms,

@@ -13,6 +13,7 @@ from app.models.issue import IssueCreate
 from app.models.task import (
     CheckStatus,
     EngineeringTask,
+    FailureClassification,
     LifecycleStatus,
     PatchArtifact,
     ReportStatus,
@@ -34,7 +35,9 @@ def _create_git_repo(tmp_path: Path) -> Path:
     repo_path.mkdir()
     subprocess.run(["git", "init", str(repo_path)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo_path), "config", "user.name", "Test User"], check=True)
-    subprocess.run(["git", "-C", str(repo_path), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_path), "config", "user.email", "test@example.com"], check=True
+    )
     (repo_path / "service.py").write_text("value = 1\n", encoding="utf-8")
     (repo_path / "delete_me.py").write_text("old = True\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo_path), "add", "."], check=True)
@@ -67,9 +70,7 @@ class StaticProvider(AIProvider):
     def generate_plan(self, issue: IssueCreate, repository: Any) -> dict[str, Any]:
         return {}
 
-    def generate_patch_proposal(
-        self, issue: IssueCreate, task: EngineeringTask
-    ) -> dict[str, Any]:
+    def generate_patch_proposal(self, issue: IssueCreate, task: EngineeringTask) -> dict[str, Any]:
         return {"status": "accepted", "changes": self.changes, "summary": "test patch"}
 
 
@@ -137,6 +138,30 @@ def test_worktree_manager_creates_and_cleans_up_safely(tmp_path: Path) -> None:
     assert not Path(record.worktree_path).exists()
 
 
+def test_noop_proposal_is_rejected_without_modifying_either_repository(
+    tmp_path: Path,
+) -> None:
+    repo = _create_git_repo(tmp_path)
+    manager = WorktreeManager(str(tmp_path / "worktrees"))
+    task = _make_task(repo, manager)
+    service = PatchGenerationService(
+        provider=StaticProvider([]),
+        worktree_manager=manager,
+    )
+
+    with pytest.raises(ValueError, match="no repository changes"):
+        service.apply_proposal(
+            task,
+            {
+                "status": "accepted",
+                "changes": [{"path": "service.py", "action": "modify", "content": "value = 1\n"}],
+            },
+        )
+
+    assert (repo / "service.py").read_text(encoding="utf-8") == "value = 1\n"
+    assert Path(task.worktree_path or "", "service.py").read_text(encoding="utf-8") == "value = 1\n"
+
+
 def test_worktree_creation_does_not_run_repository_hooks_or_filters(
     tmp_path: Path,
 ) -> None:
@@ -162,14 +187,22 @@ def test_worktree_creation_does_not_run_repository_hooks_or_filters(
     )
     subprocess.run(
         [
-            "git", "-C", str(repo), "config", "filter.unsafe.clean",
+            "git",
+            "-C",
+            str(repo),
+            "config",
+            "filter.unsafe.clean",
             f"touch '{filter_marker}'; cat",
         ],
         check=True,
     )
     subprocess.run(
         [
-            "git", "-C", str(repo), "config", "diff.external",
+            "git",
+            "-C",
+            str(repo),
+            "config",
+            "diff.external",
             f"touch '{filter_marker}'",
         ],
         check=True,
@@ -186,9 +219,7 @@ def test_worktree_creation_does_not_run_repository_hooks_or_filters(
         status=LifecycleStatus.WORKTREE_READY,
     )
     patch = PatchGenerationService(
-        StaticProvider(
-            [{"path": "new_module.py", "action": "create", "content": "value = 2\n"}]
-        ),
+        StaticProvider([{"path": "new_module.py", "action": "create", "content": "value = 2\n"}]),
         manager,
     ).generate_patch(
         IssueCreate(title=task.title, description=task.description),
@@ -301,12 +332,15 @@ def test_original_repository_remains_unchanged_after_patch(tmp_path: Path) -> No
         [{"path": "new_module.py", "action": "create", "content": "value = 2\n"}],
     )
     assert artifact.patch_sha256
-    assert subprocess.run(
-        ["git", "-C", str(repo), "status", "--porcelain"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout == before
+    assert (
+        subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        == before
+    )
 
 
 def test_new_untracked_file_is_in_complete_patch_artifact(tmp_path: Path) -> None:
@@ -380,9 +414,7 @@ def test_renamed_file_is_recorded_with_both_names(tmp_path: Path) -> None:
         "unsupported.exe",
     ],
 )
-def test_malicious_and_unsupported_paths_are_rejected(
-    tmp_path: Path, path: str
-) -> None:
+def test_malicious_and_unsupported_paths_are_rejected(tmp_path: Path, path: str) -> None:
     repo = _create_git_repo(tmp_path)
     manager = WorktreeManager(str(tmp_path / "worktrees"))
     task = _make_task(repo, manager)
@@ -487,12 +519,7 @@ def test_complete_diff_size_rejection_restores_deleted_files(tmp_path: Path) -> 
     manager = WorktreeManager(str(tmp_path / "worktrees"))
     task = _make_task(repo, manager)
     service = PatchGenerationService(
-        StaticProvider(
-            [
-                {"path": name, "action": "delete"}
-                for name in large_contents
-            ]
-        ),
+        StaticProvider([{"path": name, "action": "delete"} for name in large_contents]),
         manager,
     )
     with pytest.raises(ValueError, match="Complete patch"):
@@ -502,7 +529,10 @@ def test_complete_diff_size_rejection_restores_deleted_files(tmp_path: Path) -> 
         )
 
     worktree = Path(task.worktree_path or "")
-    assert all((worktree / name).read_text(encoding="utf-8") == content for name, content in large_contents.items())
+    assert all(
+        (worktree / name).read_text(encoding="utf-8") == content
+        for name, content in large_contents.items()
+    )
     status = subprocess.run(
         ["git", "-C", str(worktree), "status", "--porcelain"],
         check=True,
@@ -517,9 +547,7 @@ def test_single_file_size_rejection_does_not_write(tmp_path: Path) -> None:
     manager = WorktreeManager(str(tmp_path / "worktrees"))
     task = _make_task(repo, manager)
     service = PatchGenerationService(
-        StaticProvider(
-            [{"path": "oversized.py", "action": "create", "content": "x" * 300_000}]
-        ),
+        StaticProvider([{"path": "oversized.py", "action": "create", "content": "x" * 300_000}]),
         manager,
     )
     with pytest.raises(ValueError, match="file-size"):
@@ -562,7 +590,9 @@ def test_verification_docker_unavailable_blocks_without_host_execution(
         return real_run(args, *a, **kw)
 
     monkeypatch.setattr("app.services.verification_service.subprocess.run", checked_run)
-    report = VerificationService(docker).run_verification(task.task_id, task.worktree_path or "", patch)
+    report = VerificationService(docker).run_verification(
+        task.task_id, task.worktree_path or "", patch
+    )
     assert report.status == ReportStatus.BLOCKED
     assert all(
         check.status == CheckStatus.SKIPPED
@@ -570,7 +600,10 @@ def test_verification_docker_unavailable_blocks_without_host_execution(
         if check.check_id.startswith("docker-")
     )
     assert docker.commands == []
-    assert not any(any(Path(value).name in {"pytest", "ruff", "mypy"} for value in cmd) for cmd in host_commands)
+    assert not any(
+        any(Path(value).name in {"pytest", "ruff", "mypy"} for value in cmd)
+        for cmd in host_commands
+    )
 
 
 def test_missing_docker_image_blocks_verification(tmp_path: Path) -> None:
@@ -593,7 +626,9 @@ def test_docker_timeout_is_incomplete_not_pass(tmp_path: Path) -> None:
     )
 
     class TimeoutDocker(StubDocker):
-        def run(self, worktree_path: str, command: list[str], timeout_seconds: int = 120) -> DockerExecutionResult:
+        def run(
+            self, worktree_path: str, command: list[str], timeout_seconds: int = 120
+        ) -> DockerExecutionResult:
             raise subprocess.TimeoutExpired(command, timeout_seconds)
 
     report = VerificationService(TimeoutDocker()).run_verification(
@@ -613,15 +648,16 @@ def test_missing_container_tool_is_skipped_and_report_incomplete(tmp_path: Path)
         repo, tmp_path, [{"path": "new.py", "action": "create", "content": "x = 2\n"}]
     )
     docker = StubDocker(
-        results={
-            "pytest": DockerExecutionResult(CheckStatus.SKIPPED, None, "", "tool missing", 2)
-        }
+        results={"pytest": DockerExecutionResult(CheckStatus.SKIPPED, None, "", "tool missing", 2)}
     )
     report = VerificationService(docker).run_verification(
         task.task_id, task.worktree_path or "", patch
     )
     assert report.status == ReportStatus.INCOMPLETE
-    assert next(check for check in report.checks if check.check_id == "docker-pytest").status == CheckStatus.SKIPPED
+    assert (
+        next(check for check in report.checks if check.check_id == "docker-pytest").status
+        == CheckStatus.SKIPPED
+    )
 
 
 def test_failed_pytest_makes_report_failed(tmp_path: Path) -> None:
@@ -631,13 +667,22 @@ def test_failed_pytest_makes_report_failed(tmp_path: Path) -> None:
     )
     docker = StubDocker(
         results={
-            "pytest": DockerExecutionResult(CheckStatus.FAIL, 1, "failed", "assertion", 10)
+            "pytest": DockerExecutionResult(
+                CheckStatus.FAIL,
+                1,
+                "failed",
+                "assertion",
+                10,
+                FailureClassification.RECOVERABLE_CORRECTNESS,
+            )
         }
     )
     report = VerificationService(docker).run_verification(
         task.task_id, task.worktree_path or "", patch
     )
     assert report.status == ReportStatus.FAILED
+    pytest_check = next(check for check in report.checks if check.check_id == "docker-pytest")
+    assert pytest_check.failure_classification == FailureClassification.RECOVERABLE_CORRECTNESS
 
 
 def test_changed_file_hash_mismatch_fails_verification(tmp_path: Path) -> None:

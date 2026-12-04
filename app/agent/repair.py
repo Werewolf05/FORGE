@@ -79,6 +79,8 @@ class RepairProposal:
     provider_id: str
     summary: str = ""
     changes: tuple[RepairChange, ...] = ()
+    explanation: str = ""
+    test_suggestions: tuple[str, ...] = ()
     model_id: str | None = None
     metadata: dict[str, str] | None = None
     reason: str | None = None
@@ -159,6 +161,18 @@ def normalize_repair_proposal(
         provider_id=str(response.get("provider_id", response.get("provider", "unknown"))),
         summary=str(response.get("summary", "")),
         changes=changes,
+        explanation=(
+            response.get("explanation", "")
+            if isinstance(response.get("explanation", ""), str)
+            else ""
+        ),
+        test_suggestions=tuple(
+            item
+            for item in response.get("test_suggestions", [])
+            if isinstance(item, str)
+        )
+        if isinstance(response.get("test_suggestions", []), list)
+        else (),
         metadata=response.get("metadata") if isinstance(response.get("metadata"), dict) else None,
         reason=str(response["reason"]) if response.get("reason") is not None else None,
     )

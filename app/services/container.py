@@ -4,7 +4,13 @@ from dataclasses import dataclass
 
 from app.agent.mock_provider import MockAIProvider
 from app.agent.repair import RepairProvider
-from app.agent.repair_providers import create_repair_provider
+from app.agent.repair_providers import CopilotSDKRepairProvider, create_repair_provider
+from app.agent.task_generation import (
+    CopilotSDKTaskGenerationProvider,
+    MockTaskGenerationProvider,
+    TaskGenerationProvider,
+    UnavailableTaskGenerationProvider,
+)
 from app.config import Settings, load_settings
 from app.db.database import DatabaseManager
 from app.repository.inspector import RepositoryInspector
@@ -25,6 +31,7 @@ from app.vgro.models import VGROPolicy
 class AppServices:
     database: DatabaseManager
     provider: MockAIProvider
+    task_generation_provider: TaskGenerationProvider
     issue_service: IssueService
     repository_inspector: RepositoryInspector
     worktree_manager: WorktreeManager
@@ -47,10 +54,12 @@ class AppServices:
         config = settings or load_settings()
         database = DatabaseManager.from_env()
         database.init_db()
-        worktrees = WorktreeManager()
+        worktrees = WorktreeManager(config.worktree_root)
         docker = DockerSandboxService()
         provider = MockAIProvider()
-        task_service = TaskService(database)
+        task_generation_provider = _create_task_generation_provider(config)
+        task_service = TaskService(database, config.queue_max_crash_retries)
+        task_service.recover_expired_executions()
         task_service.abort_interrupted_recovery_attempts(
             older_than_seconds=config.recovery_timeout_seconds + 60
         )
@@ -69,9 +78,7 @@ class AppServices:
             worktree_manager=worktrees,
         )
         verification_service = VerificationService(docker)
-        repository_inspector = RepositoryInspector(
-            allowed_roots=config.allowed_repository_roots
-        )
+        repository_inspector = RepositoryInspector(allowed_roots=config.allowed_repository_roots)
         recovery_orchestrator = RecoveryOrchestrator(
             task_service,
             patch_service,
@@ -107,7 +114,33 @@ class AppServices:
                 decision_engine,
                 policy,
                 recovery_orchestrator,
-                provider,
+                task_generation_provider,
+                execution_lease_seconds=config.execution_lease_seconds,
+                max_concurrency=config.queue_max_concurrency,
+                max_per_repository=config.queue_max_per_repository,
             ),
             optimization_service=OptimizationService(docker),
+            task_generation_provider=task_generation_provider,
         )
+
+
+def _create_task_generation_provider(settings: Settings) -> TaskGenerationProvider:
+    provider_name = settings.task_provider.lower()
+    if provider_name == "unavailable":
+        return UnavailableTaskGenerationProvider()
+    if provider_name == "mock":
+        return MockTaskGenerationProvider(timeout_seconds=settings.task_timeout_seconds)
+    if provider_name == "copilot_sdk":
+        sdk_provider = CopilotSDKRepairProvider(
+            model=settings.task_model,
+            max_file_context_bytes=settings.task_context_file_bytes,
+            max_total_context_bytes=settings.task_context_total_bytes,
+        )
+        return CopilotSDKTaskGenerationProvider(
+            sdk_provider,
+            model_id=settings.task_model,
+            timeout_seconds=settings.task_timeout_seconds,
+            max_file_context_bytes=settings.task_context_file_bytes,
+            max_total_context_bytes=settings.task_context_total_bytes,
+        )
+    raise ValueError("ASEP_TASK_PROVIDER must be unavailable, mock, or copilot_sdk.")

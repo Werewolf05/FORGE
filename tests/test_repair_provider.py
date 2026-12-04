@@ -7,6 +7,7 @@ from app.agent.repair import (
     RepairChange,
     RepairContext,
     RepairProposal,
+    RepairTaskContext,
     normalize_repair_proposal,
 )
 from app.agent.repair_providers import (
@@ -53,7 +54,6 @@ class _Client:
 def _context() -> RepairContext:
     from app.agent.repair import (
         RepairCheckEvidence,
-        RepairTaskContext,
         RepairVerificationEvidence,
     )
     from app.models.issue import RepositoryInspectionResult
@@ -93,7 +93,13 @@ def _context() -> RepairContext:
 
 
 def test_mock_provider_is_deterministic_and_proposal_only() -> None:
-    provider = MockRepairProvider()
+    proposal = RepairProposal(
+        status="proposed",
+        provider_id="fixture-provider",
+        summary="Fix the fixture value.",
+        changes=(RepairChange(path="main.py", action="modify", content="x = 2\n"),),
+    )
+    provider = MockRepairProvider(proposal=proposal)
     first = provider.propose_repair(_context(), 10)
     second = provider.propose_repair(_context(), 10)
 
@@ -101,6 +107,13 @@ def test_mock_provider_is_deterministic_and_proposal_only() -> None:
     assert isinstance(first, RepairProposal)
     assert first.status == "proposed"
     assert first.changes[0].path == "main.py"
+
+
+def test_mock_repair_provider_without_fixture_is_unavailable() -> None:
+    result = MockRepairProvider().propose_repair(_context(), 10)
+
+    assert result.status == "unavailable"
+    assert result.provider_id == "mock-repair-v1"
 
 
 def test_unavailable_provider_is_explicit() -> None:
@@ -174,9 +187,7 @@ def test_copilot_sdk_authentication_failure_fails_closed() -> None:
 def test_copilot_sdk_rejects_empty_and_incomplete_proposals() -> None:
     provider = CopilotSDKRepairProvider(client_factory=_Client)
 
-    empty = provider._parse_response(
-        '{"status":"proposed","summary":"no change","changes":[]}'
-    )
+    empty = provider._parse_response('{"status":"proposed","summary":"no change","changes":[]}')
     incomplete = provider._parse_response(
         '{"status":"proposed","summary":"fix","changes":[{"path":"main.py","action":"modify"}]}'
     )

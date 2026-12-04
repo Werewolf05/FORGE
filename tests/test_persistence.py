@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateIndex
 
 from app.db.database import DatabaseManager
 from app.db.models import Base
@@ -44,6 +46,16 @@ def _manager(path: Path) -> DatabaseManager:
     manager = DatabaseManager(f"sqlite:///{path}")
     manager.init_db()
     return manager
+
+
+def test_postgresql_metadata_compiles_filtered_recovery_index() -> None:
+    index = next(
+        index
+        for index in Base.metadata.tables["recovery_attempts"].indexes
+        if index.name == "uq_attempt_active_task"
+    )
+    ddl = str(CreateIndex(index).compile(dialect=postgresql.dialect()))
+    assert "WHERE result = 'STARTED'" in ddl
 
 
 def _task(service: TaskService) -> EngineeringTask:
@@ -140,7 +152,7 @@ def test_database_initialization_enables_foreign_keys_and_runs_migrations(tmp_pa
             versions = session.execute(
                 text("SELECT version FROM schema_migrations ORDER BY version")
             ).scalars().all()
-            assert versions == [1, 2, 3, 4, 5]
+            assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
             inspector_names = set(
                 session.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
                 .scalars()

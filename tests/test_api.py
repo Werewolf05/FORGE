@@ -1,8 +1,16 @@
 from fastapi.testclient import TestClient
 
+from app.config import Settings
 from app.main import app
+from app.services.container import AppServices
 
 client = TestClient(app)
+
+
+def test_task_list_endpoint_returns_persisted_tasks() -> None:
+    response = client.get("/api/v1/tasks?limit=10&offset=0")
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)
 
 
 def test_health_endpoint() -> None:
@@ -11,6 +19,123 @@ def test_health_endpoint() -> None:
     response_payload = response.json()
     assert response_payload["status"] == "ok"
     assert response_payload["service"] == "ASEP"
+
+
+def test_readiness_endpoint_checks_database() -> None:
+    response = client.get("/readyz")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ready"
+
+
+def test_production_authentication_scopes_tasks_to_owner(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ASEP_DATABASE_URL", f"sqlite:///{tmp_path / 'authorization.db'}")
+    services = AppServices.create(Settings())
+    previous_services = app.state.services
+    app.state.services = services
+    monkeypatch.setattr(
+        "app.main.settings",
+        Settings(
+            environment="production",
+            debug=True,
+            auth_tokens={"alice": "a" * 32, "bob": "b" * 32},
+        ),
+    )
+    task = services.task_service.create_task(
+        "private task", "owner-scoped task evidence", "/repo", owner_id="alice"
+    )
+    try:
+        with TestClient(app) as production_client:
+            assert production_client.get(f"/api/v1/tasks/{task.task_id}").status_code == 401
+            alice = production_client.get(
+                f"/api/v1/tasks/{task.task_id}",
+                headers={"Authorization": f"Bearer {'a' * 32}"},
+            )
+            bob = production_client.get(
+                f"/api/v1/tasks/{task.task_id}",
+                headers={"Authorization": f"Bearer {'b' * 32}"},
+            )
+            assert alice.status_code == 200
+            assert bob.status_code == 404
+            assert (
+                production_client.get(
+                    f"/api/v1/tasks/{task.task_id}/evidence",
+                    headers={"Authorization": f"Bearer {'b' * 32}"},
+                ).status_code
+                == 404
+            )
+            assert (
+                production_client.post(
+                    f"/api/v1/tasks/{task.task_id}/cancel",
+                    headers={"Authorization": f"Bearer {'b' * 32}"},
+                ).status_code
+                == 404
+            )
+            assert (
+                production_client.get(
+                    f"/api/v1/tasks/{task.task_id}/executions",
+                    headers={"Authorization": f"Bearer {'a' * 32}"},
+                ).status_code
+                == 200
+            )
+            alice_tasks = production_client.get(
+                "/api/v1/tasks",
+                headers={"Authorization": f"Bearer {'a' * 32}"},
+            )
+            assert task.task_id in {item["task_id"] for item in alice_tasks.json()}
+    finally:
+        app.state.services = previous_services
+        services.database.close()
+
+
+def test_queue_api_schedules_and_cancels_owned_tasks(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ASEP_DATABASE_URL", f"sqlite:///{tmp_path / 'queue-api.db'}")
+    services = AppServices.create(Settings())
+    previous_services = app.state.services
+    app.state.services = services
+    try:
+        with TestClient(app) as queue_client:
+            response = queue_client.post(
+                "/api/v1/tasks/queue",
+                json={
+                    "title": "Queued task",
+                    "description": "Queue and cancel through the API safely.",
+                    "repository_path": "/repo",
+                    "priority": 10,
+                },
+            )
+            assert response.status_code == 201
+            queued = response.json()
+            assert queued["queue_state"] == "QUEUED"
+            assert queued["priority"] == 10
+
+            listing = queue_client.get("/api/v1/queue?queue_state=QUEUED")
+            assert listing.status_code == 200
+            assert [item["task_id"] for item in listing.json()] == [queued["task_id"]]
+
+            cancelled = queue_client.post(f"/api/v1/tasks/{queued['task_id']}/cancel")
+            assert cancelled.status_code == 200
+            assert cancelled.json()["queue_state"] == "CANCELLED"
+            idle_worker = queue_client.post(
+                "/api/v1/queue/run-next",
+                json={"worker_id": "test-worker"},
+            )
+            assert idle_worker.status_code == 200
+            assert idle_worker.json()["claimed"] is False
+            assert queue_client.get("/api/v1/workers").status_code == 200
+    finally:
+        app.state.services = previous_services
+        services.database.close()
+
+
+def test_task_generation_provider_status_endpoint() -> None:
+    response = client.get("/api/v1/task-generation/provider")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["provider_id"]
+    assert payload["provider_version"]
+    assert isinstance(payload["available"], bool)
+    assert payload["message"]
 
 
 def test_issue_submission_endpoint() -> None:
@@ -37,7 +162,9 @@ def test_repository_inspection_endpoint(tmp_path) -> None:
     subprocess.run(["git", "init", str(repo_path)], check=True, capture_output=True)
     (repo_path / "main.py").write_text("print('hello')\n", encoding="utf-8")
     (repo_path / "tests").mkdir()
-    (repo_path / "tests" / "test_main.py").write_text("def test_true():\n    assert True\n", encoding="utf-8")
+    (repo_path / "tests" / "test_main.py").write_text(
+        "def test_true():\n    assert True\n", encoding="utf-8"
+    )
 
     response = client.post(
         "/api/v1/repositories/inspect",
@@ -75,6 +202,11 @@ def test_planning_endpoint(tmp_path) -> None:
 
 def test_patch_and_evidence_endpoints_return_stored_artifacts(tmp_path, monkeypatch) -> None:
     import subprocess
+    from typing import Any
+
+    from app.agent.base import AIProvider
+    from app.models.issue import IssueCreate
+    from app.models.task import EngineeringTask
 
     repo_path = tmp_path / "patch-repo"
     repo_path.mkdir()
@@ -91,6 +223,27 @@ def test_patch_and_evidence_endpoints_return_stored_artifacts(tmp_path, monkeypa
         check=True,
         capture_output=True,
     )
+
+    class FixtureProvider(AIProvider):
+        def generate_plan(self, issue: IssueCreate, repo_context: Any) -> dict[str, Any]:
+            return {}
+
+        def generate_patch_proposal(
+            self, issue: IssueCreate, task: EngineeringTask
+        ) -> dict[str, Any]:
+            return {
+                "status": "accepted",
+                "summary": "Add the test helper.",
+                "changes": [
+                    {
+                        "path": "helper.py",
+                        "action": "create",
+                        "content": "def helper() -> int:\n    return 1\n",
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(app.state.services.patch_service, "provider", FixtureProvider())
 
     response = client.post(
         "/api/v1/agent/patch",
@@ -169,7 +322,7 @@ def test_rejected_patch_leaves_task_rejected(tmp_path) -> None:
         "/api/v1/agent/patch",
         json={
             "title": "Reject unsafe patch",
-            "description": "This request tests a rejected patch proposal.",
+            "description": "This request tests mock rejection: intentionally reject this patch proposal.",
             "repository_path": str(repo_path),
         },
     )
